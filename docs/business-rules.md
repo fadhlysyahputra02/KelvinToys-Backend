@@ -76,11 +76,17 @@ Dokumen ini menjadi acuan resmi untuk tahap implementasi berikutnya. **Tahap 1 b
 - Laporan yang dihasilkan adalah **laba kotor**, bukan laba bersih.
 - **Harga pokok transaksi (snapshot modal)** harus disimpan pada transaksi agar laporan historis lama tidak berubah ketika modal produk diperbarui di masa depan.
 
-## 9. Customer & Retensi Data
+## 9. Customer & Retensi Data (Master Customer Diimplementasikan pada Tahap 3B)
 
-- Customer langganan dipilih melalui **master customer dan ID**, bukan pencocokan nama teks bebas.
-- Terdapat permintaan retensi **3 bulan** untuk transaksi customer manual/non-langganan.
-- **JANGAN membuat job penghapusan data otomatis** sebelum kebijakan final ditetapkan.
+- Customer langganan adalah record pada master customer (`customers`), dipilih melalui **master customer dan ID (`customer_id`)**, bukan pencocokan nama teks bebas.
+- Nama tidak harus unik karena dua customer dapat memiliki nama yang sama; nama sama/mirip menampilkan kandidat untuk diperiksa administrator (`acknowledge_similar_name`).
+- Tidak ada hard delete dan tidak ada fitur gabung customer pada Tahap 3B; penonaktifan (`is_active = false`) mempertahankan record.
+- Customer nonaktif tidak dapat dipilih untuk pesanan baru.
+- **Acuan untuk Tahap Pesanan Nanti (Belum Diimplementasikan pada Tahap 3B):**
+  - `customer_id` menunjuk master customer jika dipilih; nama yang diketik manual pada pesanan **bukan** master customer walaupun tulisannya sama.
+  - Nama customer saat transaksi perlu disimpan sebagai **snapshot** pada transaksi.
+  - Klasifikasi dan riwayat transaksi tidak berubah otomatis apabila master customer kemudian diubah nama atau dinonaktifkan.
+- Terdapat permintaan retensi **3 bulan** untuk transaksi customer manual/non-langganan, namun **retensi belum diimplementasikan** dan **JANGAN membuat job/scheduler penghapusan data otomatis** sebelum kebijakan final ditetapkan.
 
 ## 10. Invoice & Audit Trail
 

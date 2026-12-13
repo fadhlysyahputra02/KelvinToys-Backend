@@ -362,3 +362,66 @@ Mengaktifkan atau menonaktifkan barang (`is_active`) dengan *optimistic concurre
 - **Auth:** `administrator`.
 - **Request Body:** `{ "version": 1, "is_active": false }`
 - **Respons Sukses (`200 OK`):** `{ "success": true, "data": { "product": { ... } } }`
+
+---
+
+## 7. Endpoint Master Customer Langganan (Tahap 3B)
+
+> **Catatan:** Modul pesanan, histori pembelian, dan retensi transaksi belum dibuat pada Tahap 3B.
+
+### `GET /api/v1/customers`
+Menampilkan daftar customer langganan dengan pagination. `sales` hanya menerima customer aktif (`is_active = true`); `administrator` dapat memfilter `is_active`.
+- **Auth:** Protected (`auth:sanctum` + validasi sesi).
+- **Query Params (opsional):** `per_page` (`1`–`100`, default `25`), `page`, `search` (pencarian `name`), `is_active` (khusus `administrator`), `sort_by` (whitelist: `id`, `name`, `created_at`, `updated_at`; default `name`), `sort_dir` (`asc` | `desc`; default `asc`).
+- **Respons (`200 OK`):**
+  ```json
+  {
+    "success": true,
+    "data": {
+      "items": [
+        {
+          "id": 1,
+          "name": "Toko Mainan Jaya",
+          "is_active": true,
+          "version": 1,
+          "created_at": "2026-12-13T16:00:00+00:00",
+          "updated_at": "2026-12-13T16:00:00+00:00"
+        }
+      ],
+      "pagination": {
+        "current_page": 1,
+        "per_page": 25,
+        "total": 1,
+        "last_page": 1
+      }
+    }
+  }
+  ```
+
+### `GET /api/v1/customers/{id}`
+Menampilkan detail customer langganan. Jika customer nonaktif, `sales` menerima `404 NOT_FOUND`, sedangkan `administrator` tetap dapat melihatnya.
+
+### `GET /api/v1/admin/customers/similar-candidates`
+Memeriksa kandidat nama customer yang sama/mirip secara eksplisit (`name` min 2 karakter, opsional `exclude_id`).
+- **Auth:** `administrator`.
+- **Respons (`200 OK`):** `{ "success": true, "data": { "candidates": [ { "id": 1, "name": "Toko Mainan Jaya", "is_active": true } ] } }`
+
+### `POST /api/v1/admin/customers`
+Membuat customer langganan baru. `name` di-trim dan spasi berulang dinormalisasi menjadi satu spasi.
+- **Auth:** `administrator`.
+- **Request Body:** `{ "name": "Toko Mainan Jaya", "is_active": true, "acknowledge_similar_name": false }`
+- **Respons (`201 Created`):** `{ "success": true, "data": { "customer": { ... } } }`
+- **Respons Konfirmasi Nama Mirip (`422`):** `error.code = "SIMILAR_NAME_CONFIRMATION_REQUIRED"` dengan `error.details.candidates` (termasuk `id` dan `is_active`).
+
+### `PATCH /api/v1/admin/customers/{id}`
+Memperbarui nama customer dengan *optimistic concurrency* (`version` wajib).
+- **Auth:** `administrator`.
+- **Request Body:** `{ "version": 1, "name": "Toko Mainan Jaya Abadi", "acknowledge_similar_name": false }`
+- **Respons (`200 OK`):** `{ "success": true, "data": { "customer": { ... } } }`
+- **Respons Konflik (`409 Conflict`):** `error.code = "VERSION_CONFLICT"` dengan `error.details.current_version` dan `error.details.current_customer`.
+
+### `PATCH /api/v1/admin/customers/{id}/status`
+Mengaktifkan atau menonaktifkan customer (`is_active`) dengan *optimistic concurrency* (`version` wajib).
+- **Auth:** `administrator`.
+- **Request Body:** `{ "version": 1, "is_active": false }`
+- **Respons (`200 OK`):** `{ "success": true, "data": { "customer": { ... } } }`
