@@ -425,3 +425,129 @@ Mengaktifkan atau menonaktifkan customer (`is_active`) dengan *optimistic concur
 - **Auth:** `administrator`.
 - **Request Body:** `{ "version": 1, "is_active": false }`
 - **Respons (`200 OK`):** `{ "success": true, "data": { "customer": { ... } } }`
+
+---
+
+## 8. Endpoint Persediaan, Penerimaan Stok, & Modal Terbaru (Tahap 4A)
+
+> **Catatan:** Modul **booking/pesanan**, **barang rusak/penyesuaian stok**, **retur**, dan **laporan laba** belum dibuat pada Tahap 4A.
+
+### `GET /api/v1/inventory/products` & `GET /api/v1/inventory/products/{id}`
+Ringkasan stok produk (paginated, default `per_page=25`, maks `100`).
+- **Auth:** Protected (`auth:sanctum` + validasi sesi).
+- **`sales`:** Hanya melihat barang aktif (`is_active = true`, `404` untuk nonaktif), menerima `sellable_stock` tanpa field modal (`latest_cost_piece`).
+- **`administrator`:** Melihat barang aktif/nonaktif beserta `sellable_stock`, `latest_cost_piece` (`nullable` decimal string), `has_stock_history`, dan `version`.
+
+### `POST /api/v1/admin/inventory/initial-stock` & `POST /api/v1/admin/inventory/restock`
+Mencatat dokumen penerimaan barang layak jual (`initial_stock` satu kali per produk yang belum memiliki histori; `restock` menambah stok layak jual).
+- **Auth:** `administrator`.
+- **Request Body:**
+  ```json
+  {
+    "idempotency_key": "restock-20261214-001",
+    "notes": "Penerimaan supplier",
+    "acknowledge_zero_cost": false,
+    "acknowledge_below_cost": false,
+    "items": [
+      {
+        "product_id": 1,
+        "input_quantity": 3,
+        "input_unit": "box",
+        "expected_pieces_per_box": 12,
+        "unit_cost_piece": "10200.00",
+        "set_as_latest_cost": true
+      }
+    ]
+  }
+  ```
+- **Aturan Konversi & Pembulatan:** `total_pieces = input_quantity * snapshot_pieces_per_box` (untuk `box`). `line_total_cost = unit_cost_piece * total_pieces` dihitung dengan `BigDecimal` dan dibulatkan *half-up* 2 desimal.
+- **Respons:** `201 Created` (`idempotent_replay: false`) atau `200 OK` (`idempotent_replay: true` jika `idempotency_key` dan payload sama).
+- **Error Khusus:** `409 IDEMPOTENCY_CONFLICT`, `409 PIECES_PER_BOX_CONFLICT`, `422 INITIAL_STOCK_NOT_ALLOWED`, `422 ZERO_COST_CONFIRMATION_REQUIRED`, `422 BELOW_COST_CONFIRMATION_REQUIRED`.
+
+### `GET /api/v1/admin/inventory/receipts` & `GET /api/v1/admin/inventory/receipts/{id}`
+Daftar paginated dan detail dokumen penerimaan (`stock_receipts` bersifat *immutable*; `PATCH`/`PUT`/`DELETE` mengembalikan `405`).
+- **Filter `receipts`:** `type` (`initial_stock` | `restock`), `product_id`, `date_from`, `date_to`, `per_page`.
+
+### `GET /api/v1/admin/inventory/movements`
+Ledger pergerakan stok *append-only* (paginated).
+- **Filter:** `product_id`, `movement_type`, `date_from`, `date_to`, `per_page`.
+
+### `PATCH /api/v1/admin/products/{id}/cost`
+Mengubah `latest_cost_piece` secara manual tanpa mengubah `sellable_stock` atau harga jual (`version` wajib untuk *optimistic concurrency*).
+- **Request Body:** `{ "version": 1, "latest_cost_piece": "14000.00", "reason": "Kenaikan harga supplier", "acknowledge_zero_cost": false, "acknowledge_below_cost": false }`
+- **Respons:** `200 OK` dengan ringkasan admin produk, atau `409 VERSION_CONFLICT` / `422 ZERO_COST_CONFIRMATION_REQUIRED` / `422 BELOW_COST_CONFIRMATION_REQUIRED`.
+
+### `GET /api/v1/admin/products/{id}/cost-history`
+Riwayat perubahan modal per produk (paginated).
+
+---
+
+## 9. Endpoint Create Barang Terpadu (`POST /api/v1/admin/products/unified`)
+
+Endpoint orkestrasi untuk membuat barang baru beserta modal opsional dan stok awal opsional dalam satu transaksi database atomik (mempertahankan `POST /api/v1/admin/products` untuk kompatibilitas backward).
+- **Auth:** `administrator`.
+- **Idempotency:** Wajib `idempotency_key` (scoped per `actor_id` + `operation`), dicek sebelum validasi keunikan `item_code`.
+- **Respons:** `201 Created` (`idempotent_replay: false`) atau `200 OK` (`idempotent_replay: true`), mengembalikan `data.product` (`toAdminInventoryArray()`) dan `data.receipt` (`null` jika tanpa stok awal).
+- **Catatan Keamanan Edit Produk:** `PATCH /api/v1/admin/products/{id}` menolak secara eksplisit (`prohibited` -> `422 VALIDATION_ERROR`) field `sellable_stock`, `stock`, `latest_cost_piece`, dan `has_stock_history`.
+
+---
+
+## 10. Endpoint Hapus Barang Terbatas (`DELETE /api/v1/admin/products/{id}`)
+
+- **Auth:** `administrator` (`sales` ditolak `403 FORBIDDEN`).
+- **Mekanisme:** **Hard delete permanen** untuk produk belum dipakai; setelah dihapus, `item_code` dapat digunakan kembali dengan ID baru.
+- **Request Body:** `{ "version": 1 }` (wajib integer `>= 1`).
+- **Eligibility (diperiksa atomik dengan `lockForUpdate()`):**
+  - Ditolak (`422 PRODUCT_DELETE_BLOCKED`) jika `sellable_stock != 0`, `has_stock_history = true`, atau terdapat record `stock_receipt_items` / `stock_movements`.
+  - Relasi pendukung `product_cost_histories` (jika ada tanpa histori stok) dibersihkan dalam transaksi yang sama, sementara `audit_logs` tetap dipertahankan secara independen.
+- **Respons Sukses (`200 OK`):** `{ "success": true, "data": { "deleted": true, "id": 10, "item_code": "BNK-02" } }`
+- **Error Konflik (`409 VERSION_CONFLICT`):** jika `version` tidak cocok.
+- **Replay Idempotency Produk Terhapus (`410 IDEMPOTENCY_RESOURCE_DELETED`):** jika `idempotency_key` create lama di-replay setelah produk dihapus.
+
+---
+
+## 11. Endpoint Stok Tidak Layak Jual & Penyesuaian Fisik (Tahap 4B)
+
+- **Auth:** `administrator` (`sales` ditolak `403 FORBIDDEN`; respons `sales` pada `/inventory/products*` tidak menyertakan `unsellable_stock`).
+- **Endpoints:**
+  - `POST /api/v1/admin/inventory/operations/mark-unsellable` (`-sellable`, `+unsellable`, 2 movement berpasangan)
+  - `POST /api/v1/admin/inventory/operations/receive-unsellable` (`+unsellable`)
+  - `POST /api/v1/admin/inventory/operations/restore-sellable` (`-unsellable`, `+sellable`, 2 movement berpasangan)
+  - `POST /api/v1/admin/inventory/operations/write-off-unsellable` (`-unsellable`)
+  - `POST /api/v1/admin/inventory/operations/adjust` (koreksi fisik `pcs` pada `sellable` atau `unsellable`, wajib `expected_version` & `expected_system_balance`; `delta=0` mencatat `no_op: true` tanpa movement)
+  - `GET /api/v1/admin/inventory/operations` & `GET /api/v1/admin/inventory/operations/{id}`
+- **Kontrak lengkap:** Lihat [`docs/frontend-stock-condition-handoff.md`](frontend-stock-condition-handoff.md).
+
+---
+
+## 12. Endpoint Pesanan & Booking Stok (Tahap 5A)
+
+- **Lifecycle:** `draft` -> `confirmed` (menambah `reserved_stock`, `available_stock = sellable_stock - reserved_stock`) -> `cancelled` (melepaskan booking).
+- **Endpoints:**
+  - `GET /api/v1/orders`, `GET /api/v1/orders/{id}`, `POST /api/v1/orders`, `PATCH /api/v1/orders/{id}`, `POST /api/v1/orders/{id}/confirm`
+  - `PATCH /api/v1/admin/orders/{id}` (revisi confirmed oleh admin), `POST /api/v1/admin/orders/{id}/cancel` (pembatalan oleh admin)
+  - `GET /api/v1/products/{id}/bookings` (ringkasan booking `sales_name` & `reserved_pieces` tanpa detail customer/harga/order sales lain)
+- **Kontrak lengkap:** Lihat [`docs/frontend-orders-reservation-handoff.md`](frontend-orders-reservation-handoff.md).
+
+---
+
+## 13. Auto Temporary Stock Hold & Realtime Broadcasting (Revisi Terarah)
+
+- **Rumus Ketersediaan:** `available_stock = sellable_stock - reserved_stock - temp_reserved_stock` (hold expired tidak dihitung walau cleanup scheduler belum berjalan).
+- **Endpoints Live Hold:**
+  - `PUT /api/v1/orders/{id}/hold-line` (desired quantity absolut; `0` = hapus line & lepas hold)
+  - `POST /api/v1/orders/{id}/hold/heartbeat` (perpanjang `expires_at` hold aktif tanpa mengubah `version`/`hold_revision`)
+  - `POST /api/v1/orders/{id}/hold/release` (lepas hold tanpa menghapus draft; cek `hold_revision`)
+  - `POST /api/v1/orders/{id}/hold/reacquire` (ambil ulang hold setelah expired)
+- **Broadcasting:** `POST /broadcasting/auth` (cookie Web + CSRF atau Bearer Android), private channels `private-inventory.updates` dan `private-inventory.product.{productId}`, event `.inventory.availability_changed` (hanya `product_id`, `inventory_revision`, `reason`, `server_time`).
+- **Kontrak lengkap:** Lihat [`docs/frontend-live-hold-handoff.md`](frontend-live-hold-handoff.md).
+
+---
+
+## 14. Endpoint Review & Finalisasi Penjualan (Tahap 5B)
+
+- **Endpoints:**
+  - `POST /api/v1/admin/orders/{id}/finalize-preview` (`administrator` saja, read-only + `preview_fingerprint`)
+  - `POST /api/v1/admin/orders/{id}/finalize` (`administrator` saja, idempotent, diskon nominal per baris, pembayaran lunas `cash` | `transfer` | `mixed`, snapshot modal & profit)
+  - `GET /api/v1/sales` & `GET /api/v1/sales/{id}` (`sales` hanya melihat miliknya tanpa field modal/profit)
+- **Kontrak lengkap:** Lihat [`docs/frontend-finalization-handoff.md`](frontend-finalization-handoff.md).

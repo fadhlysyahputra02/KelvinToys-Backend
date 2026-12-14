@@ -41,16 +41,18 @@ Dokumen ini menjadi acuan resmi untuk tahap implementasi berikutnya. **Tahap 1 b
 - Isi `pcs` per `dus` (`pieces_per_box`, integer positif `>= 1`) diatur per produk; **satu `dus` hanya satu kode barang**.
 - `item_code` diperlakukan **case-insensitive** (di-trim dan dinormalisasi huruf kapital) dengan unique constraint di database.
 - Harga jual `pcs` (`selling_price_piece`) dan harga jual `dus` (`selling_price_box`) dapat diatur berbeda, disimpan sebagai `DECIMAL(15, 2)`, dan harus non-negatif (`>= 0`). Penggunaan harga nol pada transaksi akan diputuskan pada modul transaksi.
-- **Tidak ada** gambar produk, **tidak ada** kebutuhan barcode, dan **tidak ada** penghapusan permanen barang (gunakan `is_active`).
+- **Tidak ada** gambar produk dan **tidak ada** kebutuhan barcode.
+- **Kebijakan Hapus Barang (Hard Delete Terbatas):** Administrator dapat melakukan **hard delete permanen** hanya untuk produk yang belum memiliki stok (`sellable_stock = 0`) dan belum memiliki histori operasional (`has_stock_history = false`, tidak ada `stock_receipt_items` / `stock_movements`). Barang yang sudah pernah dipakai hanya boleh dinonaktifkan (`is_active = false`). Setelah produk dihapus permanen, `item_code` **boleh digunakan kembali** dengan ID produk baru, sedangkan log audit penghapusan tetap dipertahankan.
 - Nama produk yang sama atau mirip memunculkan peringatan kandidat untuk dikonfirmasi (`acknowledge_similar_name`), bukan otomatis ditolak.
-- **Status Modul Lanjutan (Deferred):** Field/modul **stok (qty)**, **modal (HPP)**, dan **peringatan harga jual di bawah modal** belum dibuat pada Tahap 3A; akan dikelola melalui pergerakan stok dan modul modal pada tahap berikutnya.
+- **Status Modul Lanjutan (Deferred):** Modul **booking/pesanan**, **barang rusak/penyesuaian stok**, **retur**, dan **laporan laba** belum dibuat pada Tahap 4A. Saldo stok layak jual (`sellable_stock`), modal acuan terbaru (`latest_cost_piece`), dan peringatan harga jual di bawah modal telah diimplementasikan pada Tahap 4A.
 - Skala data awal diperkirakan ~10.000 produk dengan < 5 pengguna aktif.
 
 ## 5. Pemesanan, Booking, & Konkurensi Stok
 
-- Konfirmasi pesanan oleh `sales` membuat **booking stok**, dan **belum** mengurangi stok layak jual tercatat.
+- Konfirmasi pesanan oleh `sales` memindahkan temporary hold (atau membuat booking stok) menjadi **confirmed reservation**, dan **belum** mengurangi stok layak jual tercatat.
+- Draft pesanan aktif dapat memiliki **temporary hold** (`stock_holds`, TTL default `180` detik, diperpanjang lewat heartbeat `45` detik) yang ikut mengurangi `available_stock`.
 - Rumus ketersediaan:
-  $$\text{Stok Tersedia} = \text{Stok Layak Jual Tercatat} - \text{Booking Aktif}$$
+  $$\text{Stok Tersedia} = \text{Stok Layak Jual Tercatat} - \text{Confirmed Booking Aktif} - \text{Temporary Hold Aktif}$$
 - Backend **wajib mencegah booking melebihi stok tersedia** meskipun beberapa `sales` melakukan konfirmasi secara bersamaan (harus ditangani secara atomik, mis. transaksi database + `SELECT ... FOR UPDATE` / pessimistic locking).
 - `sales` **tidak boleh** mengubah atau membatalkan pesanan yang sudah dikonfirmasi.
 - `administrator` boleh merevisi atau membatalkan pesanan sebelum finalisasi; booking stok harus ikut disesuaikan secara atomik.
@@ -71,10 +73,15 @@ Dokumen ini menjadi acuan resmi untuk tahap implementasi berikutnya. **Tahap 1 b
 - Mendukung **refund** dan **pemeriksaan kondisi barang**.
 - Barang yang dinyatakan **rusak tidak kembali ke stok layak jual**.
 
-## 8. Laporan & Harga Pokok (Modal)
+## 8. Laporan & Harga Pokok / Modal (Keputusan Final: Latest Cost Reference)
 
-- Laporan yang dihasilkan adalah **laba kotor**, bukan laba bersih.
-- **Harga pokok transaksi (snapshot modal)** harus disimpan pada transaksi agar laporan historis lama tidak berubah ketika modal produk diperbarui di masa depan.
+- Metode modal yang digunakan adalah **Latest Cost Reference** (modal acuan terbaru per `pcs`), **bukan** *moving weighted average* atau FIFO.
+- Setiap produk memiliki `latest_cost_piece` (`DECIMAL(15, 2)`, `nullable` jika belum ditetapkan; dibedakan dari `0.00`).
+- Perubahan modal berlaku untuk transaksi yang difinalisasi setelah perubahan; transaksi final sebelumnya dan histori penerimaan lama **tidak** dihitung ulang.
+- Perubahan modal tidak otomatis mengubah harga jual.
+- Pesanan booking nantinya mengambil snapshot modal acuan saat finalisasi admin dan menyimpannya pada detail transaksi.
+- Retur nantinya memakai modal dan harga transaksi asal.
+- Laporan yang dihasilkan adalah **laba kotor** (menggunakan modal acuan saat transaksi, bukan penelusuran actual cost per batch), bukan laba bersih.
 
 ## 9. Customer & Retensi Data (Master Customer Diimplementasikan pada Tahap 3B)
 
@@ -100,6 +107,5 @@ Dokumen ini menjadi acuan resmi untuk tahap implementasi berikutnya. **Tahap 1 b
 ## 11. Poin yang Belum Diputuskan (Membutuhkan Konfirmasi Pemilik Produk)
 
 1. **Jenis Diskon per Item:** Apakah nominal tetap, persentase, atau keduanya.
-2. **Metode Perhitungan Modal:** Rekomendasi adalah *moving weighted average*, namun statusnya masih menunggu persetujuan final.
-3. **Kebijakan Retensi 3 Bulan (Customer Manual/Non-Langganan):** Mekanisme penghapusan/arsip dan dampaknya terhadap riwayat stok serta laporan laba kotor belum final.
-4. **Detail Printer & Kertas Invoice:** Ukuran kertas, tipe printer (dot-matrix/thermal/laser/A4/continuous form), dan layout persis belum ditentukan.
+2. **Kebijakan Retensi 3 Bulan (Customer Manual/Non-Langganan):** Mekanisme penghapusan/arsip dan dampaknya terhadap riwayat stok serta laporan laba kotor belum final.
+3. **Detail Printer & Kertas Invoice:** Ukuran kertas, tipe printer (dot-matrix/thermal/laser/A4/continuous form), dan layout persis belum ditentukan.

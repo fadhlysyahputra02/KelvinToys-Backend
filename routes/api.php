@@ -1,12 +1,23 @@
 <?php
 
 use App\Http\Controllers\Api\V1\Admin\CustomerController as AdminCustomerController;
+use App\Http\Controllers\Api\V1\Admin\InventoryController as AdminInventoryController;
+use App\Http\Controllers\Api\V1\Admin\OrderController as AdminOrderController;
+use App\Http\Controllers\Api\V1\Admin\OrderFinalizeController;
 use App\Http\Controllers\Api\V1\Admin\ProductController as AdminProductController;
+use App\Http\Controllers\Api\V1\Admin\ProductCostController;
 use App\Http\Controllers\Api\V1\Admin\SalesController;
+use App\Http\Controllers\Api\V1\Admin\StockOperationController;
+use App\Http\Controllers\Api\V1\Admin\UnifiedProductController;
 use App\Http\Controllers\Api\V1\AuthController;
 use App\Http\Controllers\Api\V1\CustomerController;
+use App\Http\Controllers\Api\V1\DraftHoldController;
 use App\Http\Controllers\Api\V1\HealthController;
+use App\Http\Controllers\Api\V1\InventoryController;
+use App\Http\Controllers\Api\V1\OrderController;
+use App\Http\Controllers\Api\V1\ProductBookingController;
 use App\Http\Controllers\Api\V1\ProductController;
+use App\Http\Controllers\Api\V1\SaleController;
 use App\Models\User;
 use Illuminate\Support\Facades\Route;
 
@@ -30,15 +41,77 @@ Route::prefix('v1')->group(function (): void {
         ->group(function (): void {
             Route::get('/', [ProductController::class, 'index']);
             Route::get('/{id}', [ProductController::class, 'show'])->whereNumber('id');
+            Route::get('/{id}/bookings', [ProductBookingController::class, 'show'])->whereNumber('id');
         });
 
     Route::prefix('admin/products')
         ->middleware(['auth:sanctum', 'auth.session_valid', 'role:'.User::ROLE_ADMINISTRATOR, 'throttle:admin-sensitive'])
         ->group(function (): void {
             Route::get('/similar-candidates', [AdminProductController::class, 'similarCandidates']);
+            Route::post('/unified', [UnifiedProductController::class, 'store']);
             Route::post('/', [AdminProductController::class, 'store']);
             Route::patch('/{id}', [AdminProductController::class, 'update'])->whereNumber('id');
             Route::patch('/{id}/status', [AdminProductController::class, 'updateStatus'])->whereNumber('id');
+            Route::delete('/{id}', [AdminProductController::class, 'destroy'])->whereNumber('id');
+            Route::patch('/{id}/cost', [ProductCostController::class, 'updateCost'])->whereNumber('id');
+            Route::get('/{id}/cost-history', [ProductCostController::class, 'history'])->whereNumber('id');
+        });
+
+    Route::prefix('inventory')
+        ->middleware(['auth:sanctum', 'auth.session_valid'])
+        ->group(function (): void {
+            Route::get('/products', [InventoryController::class, 'index']);
+            Route::get('/products/{id}', [InventoryController::class, 'show'])->whereNumber('id');
+        });
+
+    Route::prefix('admin/inventory')
+        ->middleware(['auth:sanctum', 'auth.session_valid', 'role:'.User::ROLE_ADMINISTRATOR, 'throttle:admin-sensitive'])
+        ->group(function (): void {
+            Route::post('/initial-stock', [AdminInventoryController::class, 'initialStock']);
+            Route::post('/restock', [AdminInventoryController::class, 'restock']);
+            Route::get('/receipts', [AdminInventoryController::class, 'receipts']);
+            Route::get('/receipts/{id}', [AdminInventoryController::class, 'showReceipt'])->whereNumber('id');
+            Route::get('/movements', [AdminInventoryController::class, 'movements']);
+
+            Route::prefix('operations')->group(function (): void {
+                Route::get('/', [StockOperationController::class, 'index']);
+                Route::get('/{id}', [StockOperationController::class, 'show'])->whereNumber('id');
+                Route::post('/mark-unsellable', [StockOperationController::class, 'markUnsellable']);
+                Route::post('/receive-unsellable', [StockOperationController::class, 'receiveUnsellable']);
+                Route::post('/restore-sellable', [StockOperationController::class, 'restoreSellable']);
+                Route::post('/write-off-unsellable', [StockOperationController::class, 'writeOffUnsellable']);
+                Route::post('/adjust', [StockOperationController::class, 'adjust']);
+            });
+        });
+
+    Route::prefix('orders')
+        ->middleware(['auth:sanctum', 'auth.session_valid'])
+        ->group(function (): void {
+            Route::get('/', [OrderController::class, 'index']);
+            Route::post('/', [OrderController::class, 'store']);
+            Route::get('/{id}', [OrderController::class, 'show'])->whereNumber('id');
+            Route::patch('/{id}', [OrderController::class, 'update'])->whereNumber('id');
+            Route::post('/{id}/confirm', [OrderController::class, 'confirm'])->whereNumber('id');
+            Route::put('/{id}/hold-line', [DraftHoldController::class, 'setHoldLine'])->whereNumber('id');
+            Route::post('/{id}/hold/heartbeat', [DraftHoldController::class, 'heartbeat'])->whereNumber('id');
+            Route::post('/{id}/hold/release', [DraftHoldController::class, 'release'])->whereNumber('id');
+            Route::post('/{id}/hold/reacquire', [DraftHoldController::class, 'reacquire'])->whereNumber('id');
+        });
+
+    Route::prefix('admin/orders')
+        ->middleware(['auth:sanctum', 'auth.session_valid', 'role:'.User::ROLE_ADMINISTRATOR, 'throttle:admin-sensitive'])
+        ->group(function (): void {
+            Route::patch('/{id}', [AdminOrderController::class, 'revise'])->whereNumber('id');
+            Route::post('/{id}/cancel', [AdminOrderController::class, 'cancel'])->whereNumber('id');
+            Route::post('/{id}/finalize-preview', [OrderFinalizeController::class, 'preview'])->whereNumber('id');
+            Route::post('/{id}/finalize', [OrderFinalizeController::class, 'finalize'])->whereNumber('id');
+        });
+
+    Route::prefix('sales')
+        ->middleware(['auth:sanctum', 'auth.session_valid'])
+        ->group(function (): void {
+            Route::get('/', [SaleController::class, 'index']);
+            Route::get('/{id}', [SaleController::class, 'show'])->whereNumber('id');
         });
 
     Route::prefix('customers')

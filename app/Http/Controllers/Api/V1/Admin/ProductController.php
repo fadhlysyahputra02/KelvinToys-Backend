@@ -6,7 +6,9 @@ use App\Http\Controllers\Controller;
 use App\Models\AuditLog;
 use App\Models\Product;
 use App\Models\User;
+use App\Services\ProductDeleteService;
 use App\Support\ApiResponse;
+use App\Support\BelowCostEvaluator;
 use App\Support\ProductNameMatcher;
 use Illuminate\Database\QueryException;
 use Illuminate\Http\JsonResponse;
@@ -133,6 +135,11 @@ class ProductController extends Controller
             'selling_price_piece' => ['sometimes', 'required', 'numeric', 'min:0', 'max:999999999999.99', 'regex:/^\d+(\.\d{1,2})?$/'],
             'selling_price_box' => ['sometimes', 'required', 'numeric', 'min:0', 'max:999999999999.99', 'regex:/^\d+(\.\d{1,2})?$/'],
             'acknowledge_similar_name' => ['nullable', 'boolean'],
+            'acknowledge_below_cost' => ['nullable', 'boolean'],
+            'sellable_stock' => ['prohibited'],
+            'stock' => ['prohibited'],
+            'latest_cost_piece' => ['prohibited'],
+            'has_stock_history' => ['prohibited'],
         ]);
 
         /** @var User $actor */
@@ -195,6 +202,22 @@ class ProductController extends Controller
                     $assign('selling_price_box', ProductNameMatcher::formatDecimal($validated['selling_price_box']));
                 }
 
+                if (
+                    $product->latest_cost_piece !== null
+                    && (
+                        array_key_exists('selling_price_piece', $after)
+                        || array_key_exists('selling_price_box', $after)
+                        || array_key_exists('pieces_per_box', $after)
+                    )
+                ) {
+                    $warning = BelowCostEvaluator::evaluateProduct($product);
+                    if ($warning !== null && ! $request->boolean('acknowledge_below_cost')) {
+                        return [
+                            'below_cost' => [$warning],
+                        ];
+                    }
+                }
+
                 if ($after !== []) {
                     $product->version = ((int) $product->version) + 1;
                     $product->save();
@@ -251,6 +274,15 @@ class ProductController extends Controller
                 'Ditemukan barang dengan nama yang sama atau mirip. Konfirmasi untuk melanjutkan penyimpanan.',
                 422,
                 ['candidates' => $result['similar']],
+            );
+        }
+
+        if (! empty($result['below_cost'])) {
+            return ApiResponse::error(
+                'BELOW_COST_CONFIRMATION_REQUIRED',
+                'Harga jual berada di bawah modal acuan terbaru. Konfirmasi untuk melanjutkan.',
+                422,
+                ['warnings' => $result['below_cost']],
             );
         }
 
@@ -328,6 +360,61 @@ class ProductController extends Controller
 
         return ApiResponse::success([
             'product' => $updated->toApiArray(),
+        ]);
+    }
+
+    public function destroy(Request $request, int $id, ProductDeleteService $deleteService): JsonResponse
+    {
+        $validated = $request->validate([
+            'version' => ['required', 'integer', 'min:1'],
+        ]);
+
+        /** @var User $actor */
+        $actor = $request->user();
+
+        $result = $deleteService->hardDelete(
+            productId: $id,
+            expectedVersion: (int) $validated['version'],
+            actor: $actor,
+            ipAddress: $request->ip(),
+            userAgent: $request->userAgent(),
+        );
+
+        if (! empty($result['not_found'])) {
+            return ApiResponse::error(
+                'NOT_FOUND',
+                'Resource tidak ditemukan.',
+                404,
+            );
+        }
+
+        if (! empty($result['conflict'])) {
+            /** @var Product $current */
+            $current = $result['product'];
+
+            return ApiResponse::error(
+                'VERSION_CONFLICT',
+                'Data barang telah diubah oleh admin lain. Muat ulang data terbaru sebelum menyimpan.',
+                409,
+                [
+                    'current_version' => (int) $current->version,
+                    'current_product' => $current->toApiArray(),
+                ],
+            );
+        }
+
+        if (! empty($result['blocked'])) {
+            return ApiResponse::error(
+                'PRODUCT_DELETE_BLOCKED',
+                'Barang sudah memiliki stok atau riwayat penggunaan. Gunakan Nonaktifkan agar riwayat tetap tersimpan.',
+                422,
+            );
+        }
+
+        return ApiResponse::success([
+            'deleted' => true,
+            'id' => $result['product_id'],
+            'item_code' => $result['item_code'],
         ]);
     }
 }

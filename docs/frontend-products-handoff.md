@@ -2,7 +2,7 @@
 
 Dokumen ini menjadi acuan integrasi modul **Master Barang (Tahap 3A)** berdasarkan implementasi dan pengujian aktual backend.
 
-> **Belum Tersedia pada Tahap 3A:** Data **stok (qty)**, **modal (HPP)**, dan **peringatan harga jual di bawah modal** belum ada di API. Jangan menampilkan angka stok atau modal palsu di UI.
+> **Catatan Pembaruan (Penyatuan Alur Barang & Stok):** Untuk alur form terpadu "Barang & Stok" (identitas + harga + modal opsional + stok awal opsional), gunakan `POST /api/v1/admin/products/unified` sesuai [`docs/frontend-unified-products-handoff.md`](frontend-unified-products-handoff.md). Endpoint `PATCH /api/v1/admin/products/{id}` secara eksplisit menolak field `sellable_stock`, `stock`, `latest_cost_piece`, dan `has_stock_history` (`422 VALIDATION_ERROR`).
 
 ## 1. Daftar Endpoint
 

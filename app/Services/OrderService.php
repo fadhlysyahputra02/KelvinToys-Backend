@@ -1,0 +1,1198 @@
+<?php
+
+namespace App\Services;
+
+use App\Models\AuditLog;
+use App\Models\Customer;
+use App\Models\IdempotencyKey;
+use App\Models\Order;
+use App\Models\OrderItem;
+use App\Models\Product;
+use App\Models\StockHold;
+use App\Models\StockReservation;
+use App\Models\User;
+use App\Support\BelowCostEvaluator;
+use App\Support\InventoryBroadcaster;
+use Brick\Math\BigDecimal;
+use Brick\Math\RoundingMode;
+use Illuminate\Database\QueryException;
+use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
+
+class OrderService
+{
+    /**
+     * Create a draft order (does not reserve stock).
+     *
+     * @param  array<string, mixed>  $data
+     * @return array<string, mixed>
+     */
+    public function createDraft(
+        string $idempotencyKey,
+        array $data,
+        User $actor,
+        ?string $ipAddress = null,
+        ?string $userAgent = null,
+    ): array {
+        $normalizedItems = $this->normalizeInputItems($data['items'] ?? []);
+        $payloadHash = hash('sha256', (string) json_encode([
+            'customer_id' => $data['customer_id'] ?? null,
+            'customer_name' => isset($data['customer_name']) ? Customer::normalizeDisplayName((string) $data['customer_name']) : null,
+            'notes' => isset($data['notes']) ? trim((string) $data['notes']) : null,
+            'items' => $normalizedItems,
+        ]));
+
+        try {
+            return DB::transaction(function () use (
+                $idempotencyKey,
+                $payloadHash,
+                $data,
+                $normalizedItems,
+                $actor,
+                $ipAddress,
+                $userAgent,
+            ): array {
+                $existingKey = IdempotencyKey::query()
+                    ->where('actor_id', $actor->id)
+                    ->where('operation', IdempotencyKey::OP_ORDER_CREATE)
+                    ->where('idempotency_key', $idempotencyKey)
+                    ->lockForUpdate()
+                    ->first();
+
+                if ($existingKey !== null) {
+                    return $this->resolveExistingOrderKey($existingKey, $payloadHash);
+                }
+
+                $customerResolved = $this->resolveCustomer($data, requireCustomer: false);
+                if (isset($customerResolved['error'])) {
+                    return $customerResolved;
+                }
+
+                $productIds = array_column($normalizedItems, 'product_id');
+                if (count($productIds) !== count(array_unique($productIds))) {
+                    return $this->error(
+                        'DUPLICATE_ORDER_PRODUCT',
+                        'Produk yang sama tidak boleh muncul lebih dari satu kali dalam satu pesanan.',
+                        422,
+                    );
+                }
+
+                $sortedIds = $productIds;
+                sort($sortedIds);
+                $products = Product::query()
+                    ->whereIn('id', $sortedIds)
+                    ->orderBy('id')
+                    ->get()
+                    ->keyBy('id');
+
+                $built = $this->buildItemsFromMaster($normalizedItems, $products);
+                if (isset($built['error'])) {
+                    return $built;
+                }
+
+                $now = now();
+                $order = Order::query()->create([
+                    'order_number' => 'ORD-'.$now->format('YmdHis').'-'.strtoupper(Str::random(6)),
+                    'status' => Order::STATUS_DRAFT,
+                    'owner_id' => $actor->id,
+                    'customer_id' => $customerResolved['customer_id'],
+                    'customer_type' => $customerResolved['customer_type'],
+                    'customer_name_snapshot' => $customerResolved['customer_name_snapshot'],
+                    'total_amount' => $built['total_amount'],
+                    'notes' => isset($data['notes']) && $data['notes'] !== null ? trim((string) $data['notes']) : null,
+                    'version' => 1,
+                ]);
+
+                foreach ($built['lines'] as $line) {
+                    $order->items()->create($line);
+                }
+
+                AuditLog::query()->create([
+                    'actor_id' => $actor->id,
+                    'target_type' => 'order',
+                    'entity_id' => $order->id,
+                    'action' => 'order.draft_created',
+                    'changes' => [
+                        'order_number' => $order->order_number,
+                        'owner_id' => $order->owner_id,
+                        'customer_type' => $order->customer_type,
+                        'customer_name_snapshot' => $order->customer_name_snapshot,
+                        'total_amount' => (string) $order->total_amount,
+                        'item_count' => count($built['lines']),
+                    ],
+                    'ip_address' => $ipAddress,
+                    'user_agent' => $userAgent,
+                ]);
+
+                IdempotencyKey::query()->create([
+                    'actor_id' => $actor->id,
+                    'operation' => IdempotencyKey::OP_ORDER_CREATE,
+                    'idempotency_key' => $idempotencyKey,
+                    'payload_hash' => $payloadHash,
+                    'resource_type' => 'order',
+                    'resource_id' => $order->id,
+                ]);
+
+                $order->load(['owner', 'items']);
+
+                return [
+                    'order' => $order,
+                    'idempotent_replay' => false,
+                ];
+            });
+        } catch (QueryException $e) {
+            if ((string) $e->getCode() === '23000') {
+                $existingKey = IdempotencyKey::query()
+                    ->where('actor_id', $actor->id)
+                    ->where('operation', IdempotencyKey::OP_ORDER_CREATE)
+                    ->where('idempotency_key', $idempotencyKey)
+                    ->first();
+
+                if ($existingKey !== null) {
+                    return $this->resolveExistingOrderKey($existingKey, $payloadHash);
+                }
+            }
+
+            throw $e;
+        }
+    }
+
+    /**
+     * Update an existing draft order (does not reserve stock).
+     *
+     * @param  array<string, mixed>  $data
+     * @return array<string, mixed>
+     */
+    public function updateDraft(
+        int $orderId,
+        int $expectedVersion,
+        array $data,
+        User $actor,
+        ?string $ipAddress = null,
+        ?string $userAgent = null,
+    ): array {
+        $normalizedItems = $this->normalizeInputItems($data['items'] ?? []);
+        $productIds = array_column($normalizedItems, 'product_id');
+        if (count($productIds) !== count(array_unique($productIds))) {
+            return $this->error(
+                'DUPLICATE_ORDER_PRODUCT',
+                'Produk yang sama tidak boleh muncul lebih dari satu kali dalam satu pesanan.',
+                422,
+            );
+        }
+
+        return DB::transaction(function () use (
+            $orderId,
+            $expectedVersion,
+            $data,
+            $normalizedItems,
+            $productIds,
+            $actor,
+            $ipAddress,
+            $userAgent,
+        ): array {
+            $order = Order::query()->lockForUpdate()->find($orderId);
+            if ($order === null) {
+                return $this->error('NOT_FOUND', 'Pesanan tidak ditemukan.', 404);
+            }
+
+            if ($actor->isSales() && (int) $order->owner_id !== (int) $actor->id) {
+                return $this->error('FORBIDDEN', 'Anda tidak memiliki akses ke pesanan ini.', 403);
+            }
+
+            if ($order->status !== Order::STATUS_DRAFT) {
+                return $this->error(
+                    'INVALID_ORDER_STATUS',
+                    'Hanya pesanan berstatus draft yang dapat diubah melalui endpoint ini.',
+                    422,
+                );
+            }
+
+            if ((int) $order->version !== $expectedVersion) {
+                return $this->versionConflict($order);
+            }
+
+            $customerResolved = $this->resolveCustomer($data, requireCustomer: false);
+            if (isset($customerResolved['error'])) {
+                return $customerResolved;
+            }
+
+            $sortedIds = $productIds;
+            sort($sortedIds);
+            $products = Product::query()
+                ->whereIn('id', $sortedIds)
+                ->orderBy('id')
+                ->get()
+                ->keyBy('id');
+
+            $built = $this->buildItemsFromMaster($normalizedItems, $products);
+            if (isset($built['error'])) {
+                return $built;
+            }
+
+            $order->customer_id = $customerResolved['customer_id'];
+            $order->customer_type = $customerResolved['customer_type'];
+            $order->customer_name_snapshot = $customerResolved['customer_name_snapshot'];
+            $order->total_amount = $built['total_amount'];
+            $order->notes = array_key_exists('notes', $data)
+                ? ($data['notes'] !== null ? trim((string) $data['notes']) : null)
+                : $order->notes;
+            $order->version = ((int) $order->version) + 1;
+            $order->save();
+
+            $order->items()->delete();
+            foreach ($built['lines'] as $line) {
+                $order->items()->create($line);
+            }
+
+            AuditLog::query()->create([
+                'actor_id' => $actor->id,
+                'target_type' => 'order',
+                'entity_id' => $order->id,
+                'action' => 'order.draft_updated',
+                'changes' => [
+                    'order_number' => $order->order_number,
+                    'customer_type' => $order->customer_type,
+                    'customer_name_snapshot' => $order->customer_name_snapshot,
+                    'total_amount' => (string) $order->total_amount,
+                    'item_count' => count($built['lines']),
+                ],
+                'ip_address' => $ipAddress,
+                'user_agent' => $userAgent,
+            ]);
+
+            $order->load(['owner', 'items']);
+
+            return [
+                'order' => $order,
+            ];
+        });
+    }
+
+    /**
+     * Confirm a draft order and atomically reserve stock.
+     *
+     * @return array<string, mixed>
+     */
+    public function confirm(
+        int $orderId,
+        string $idempotencyKey,
+        int $expectedVersion,
+        User $actor,
+        ?string $ipAddress = null,
+        ?string $userAgent = null,
+    ): array {
+        $payloadHash = hash('sha256', (string) json_encode([
+            'order_id' => $orderId,
+            'expected_version' => $expectedVersion,
+        ]));
+
+        try {
+            return DB::transaction(function () use (
+                $orderId,
+                $idempotencyKey,
+                $payloadHash,
+                $expectedVersion,
+                $actor,
+                $ipAddress,
+                $userAgent,
+            ): array {
+                $existingKey = IdempotencyKey::query()
+                    ->where('actor_id', $actor->id)
+                    ->where('operation', IdempotencyKey::OP_ORDER_CONFIRM)
+                    ->where('idempotency_key', $idempotencyKey)
+                    ->lockForUpdate()
+                    ->first();
+
+                if ($existingKey !== null) {
+                    return $this->resolveExistingOrderKey($existingKey, $payloadHash);
+                }
+
+                $order = Order::query()->with('items')->lockForUpdate()->find($orderId);
+                if ($order === null) {
+                    return $this->error('NOT_FOUND', 'Pesanan tidak ditemukan.', 404);
+                }
+
+                if ($actor->isSales() && (int) $order->owner_id !== (int) $actor->id) {
+                    return $this->error('FORBIDDEN', 'Anda tidak memiliki akses ke pesanan ini.', 403);
+                }
+
+                if ($order->status !== Order::STATUS_DRAFT) {
+                    return $this->error(
+                        'INVALID_ORDER_STATUS',
+                        'Hanya pesanan berstatus draft yang dapat dikonfirmasi.',
+                        422,
+                    );
+                }
+
+                if ((int) $order->version !== $expectedVersion) {
+                    return $this->versionConflict($order);
+                }
+
+                if ($order->items->isEmpty()) {
+                    return $this->error('EMPTY_ORDER_ITEMS', 'Pesanan harus memiliki minimal 1 item.', 422);
+                }
+
+                // Validate customer requirement on confirmation
+                if ($order->customer_type === Order::CUSTOMER_TYPE_MASTER) {
+                    $customer = $order->customer_id !== null
+                        ? Customer::query()->find($order->customer_id)
+                        : null;
+                    if ($customer === null || ! $customer->is_active) {
+                        return $this->error(
+                            'CUSTOMER_INACTIVE',
+                            'Customer langganan tidak aktif atau tidak ditemukan.',
+                            422,
+                        );
+                    }
+                    $order->customer_name_snapshot = $customer->name;
+                } elseif (trim((string) $order->customer_name_snapshot) === '') {
+                    return $this->error(
+                        'CUSTOMER_REQUIRED',
+                        'Customer langganan atau nama customer manual wajib diisi sebelum konfirmasi.',
+                        422,
+                    );
+                }
+
+                $productIds = $order->items->pluck('product_id')->unique()->sort()->values()->all();
+                $products = Product::query()
+                    ->whereIn('id', $productIds)
+                    ->orderBy('id')
+                    ->lockForUpdate()
+                    ->get()
+                    ->keyBy('id');
+
+                $snapshotChanges = [];
+
+                foreach ($order->items as $item) {
+                    /** @var Product|null $product */
+                    $product = $products->get($item->product_id);
+                    if ($product === null || ! $product->is_active) {
+                        return $this->error(
+                            'PRODUCT_INACTIVE',
+                            "Barang {$item->item_code_snapshot} tidak aktif atau sudah dihapus.",
+                            422,
+                            ['product_id' => $item->product_id],
+                        );
+                    }
+
+                    $currentUnitPrice = $item->input_unit === OrderItem::UNIT_BOX
+                        ? (string) $product->selling_price_box
+                        : (string) $product->selling_price_piece;
+
+                    if (
+                        (int) $item->snapshot_pieces_per_box !== (int) $product->pieces_per_box
+                        || (string) $item->unit_price_snapshot !== $currentUnitPrice
+                    ) {
+                        $snapshotChanges[] = [
+                            'product_id' => $product->id,
+                            'item_code' => $product->item_code,
+                            'name' => $product->name,
+                            'input_unit' => $item->input_unit,
+                            'old_pieces_per_box' => (int) $item->snapshot_pieces_per_box,
+                            'current_pieces_per_box' => (int) $product->pieces_per_box,
+                            'old_unit_price' => (string) $item->unit_price_snapshot,
+                            'current_unit_price' => $currentUnitPrice,
+                        ];
+                    }
+                }
+
+                if ($snapshotChanges !== []) {
+                    return $this->error(
+                        'ORDER_SNAPSHOT_CONFLICT',
+                        'Harga jual atau isi dus master telah berubah sejak draft dibuat. Perbarui draft sebelum konfirmasi.',
+                        409,
+                        ['changes' => $snapshotChanges],
+                    );
+                }
+
+                // Check if this draft used temporary holds (any StockHold row exists for this order)
+                $hasHoldRecords = StockHold::query()->where('order_id', $order->id)->exists();
+                $activeHoldsByProduct = StockHold::query()
+                    ->where('order_id', $order->id)
+                    ->active()
+                    ->lockForUpdate()
+                    ->get()
+                    ->keyBy('product_id');
+
+                if ($hasHoldRecords) {
+                    $expiredProductIds = [];
+                    foreach ($order->items as $item) {
+                        /** @var StockHold|null $hold */
+                        $hold = $activeHoldsByProduct->get($item->product_id);
+                        if ($hold === null || (int) $hold->held_pieces !== (int) $item->total_pieces) {
+                            $expiredProductIds[] = (int) $item->product_id;
+                        }
+                    }
+
+                    if ($expiredProductIds !== []) {
+                        return $this->error(
+                            'HOLD_EXPIRED',
+                            'Hold sementara untuk satu atau lebih item telah kedaluwarsa atau dilepas. Lakukan reacquire hold sebelum konfirmasi.',
+                            409,
+                            [
+                                'expired_product_ids' => $expiredProductIds,
+                                'server_time' => now()->toIso8601String(),
+                            ],
+                        );
+                    }
+                }
+
+                // Check available stock for all items
+                foreach ($order->items as $item) {
+                    /** @var Product $product */
+                    $product = $products->get($item->product_id);
+                    $otherActiveHolds = (int) StockHold::query()
+                        ->where('product_id', $product->id)
+                        ->where('order_id', '!=', $order->id)
+                        ->active()
+                        ->lockForUpdate()
+                        ->sum('held_pieces');
+                    $available = (int) $product->sellable_stock - (int) $product->reserved_stock - $otherActiveHolds;
+
+                    if ($available < (int) $item->total_pieces) {
+                        return $this->error(
+                            'INSUFFICIENT_AVAILABLE_STOCK',
+                            "Stok tersedia untuk {$product->item_code} tidak mencukupi.",
+                            422,
+                            [
+                                'product_id' => $product->id,
+                                'item_code' => $product->item_code,
+                                'sellable_stock' => (int) $product->sellable_stock,
+                                'reserved_stock' => (int) $product->reserved_stock,
+                                'temp_reserved_stock' => $otherActiveHolds,
+                                'available_stock' => max(0, $available),
+                                'requested_pieces' => (int) $item->total_pieces,
+                            ],
+                        );
+                    }
+                }
+
+                $now = now();
+                foreach ($order->items as $item) {
+                    /** @var Product $product */
+                    $product = $products->get($item->product_id);
+                    $product->reserved_stock = ((int) $product->reserved_stock) + (int) $item->total_pieces;
+                    $product->inventory_revision = ((int) ($product->inventory_revision ?? 1)) + 1;
+                    $product->save();
+
+                    /** @var StockHold|null $hold */
+                    $hold = $activeHoldsByProduct->get($item->product_id);
+                    if ($hold !== null) {
+                        $hold->status = StockHold::STATUS_CONVERTED;
+                        $hold->released_at = $now;
+                        $hold->release_reason = 'converted_to_reservation';
+                        $hold->save();
+                    }
+
+                    StockReservation::query()->create([
+                        'order_id' => $order->id,
+                        'order_item_id' => $item->id,
+                        'product_id' => $product->id,
+                        'owner_id' => $order->owner_id,
+                        'reserved_pieces' => (int) $item->total_pieces,
+                        'status' => StockReservation::STATUS_ACTIVE,
+                    ]);
+
+                    InventoryBroadcaster::dispatchAfterCommit(
+                        $product->id,
+                        (int) $product->inventory_revision,
+                        'order_confirmed',
+                    );
+                }
+
+                $order->status = Order::STATUS_CONFIRMED;
+                $order->confirmed_at = $now;
+                $order->confirmed_by = $actor->id;
+                $order->version = ((int) $order->version) + 1;
+                $order->hold_revision = ((int) $order->hold_revision) + 1;
+                $order->save();
+
+                AuditLog::query()->create([
+                    'actor_id' => $actor->id,
+                    'target_type' => 'order',
+                    'entity_id' => $order->id,
+                    'action' => 'order.confirmed',
+                    'changes' => [
+                        'order_number' => $order->order_number,
+                        'owner_id' => $order->owner_id,
+                        'reserved_items' => $order->items->map(fn (OrderItem $i): array => [
+                            'product_id' => $i->product_id,
+                            'reserved_pieces' => (int) $i->total_pieces,
+                        ])->all(),
+                    ],
+                    'ip_address' => $ipAddress,
+                    'user_agent' => $userAgent,
+                ]);
+
+                IdempotencyKey::query()->create([
+                    'actor_id' => $actor->id,
+                    'operation' => IdempotencyKey::OP_ORDER_CONFIRM,
+                    'idempotency_key' => $idempotencyKey,
+                    'payload_hash' => $payloadHash,
+                    'resource_type' => 'order',
+                    'resource_id' => $order->id,
+                ]);
+
+                $order->load(['owner', 'items']);
+
+                return [
+                    'order' => $order,
+                    'idempotent_replay' => false,
+                ];
+            });
+        } catch (QueryException $e) {
+            if ((string) $e->getCode() === '23000') {
+                $existingKey = IdempotencyKey::query()
+                    ->where('actor_id', $actor->id)
+                    ->where('operation', IdempotencyKey::OP_ORDER_CONFIRM)
+                    ->where('idempotency_key', $idempotencyKey)
+                    ->first();
+
+                if ($existingKey !== null) {
+                    return $this->resolveExistingOrderKey($existingKey, $payloadHash);
+                }
+            }
+
+            throw $e;
+        }
+    }
+
+    /**
+     * Admin revises a confirmed order, adjusting reservations atomically by delta without double-counting own booking.
+     *
+     * @param  array<string, mixed>  $data
+     * @return array<string, mixed>
+     */
+    public function reviseConfirmed(
+        int $orderId,
+        string $idempotencyKey,
+        int $expectedVersion,
+        array $data,
+        User $actor,
+        ?string $ipAddress = null,
+        ?string $userAgent = null,
+    ): array {
+        $normalizedItems = $this->normalizeInputItems($data['items'] ?? []);
+        $reason = trim((string) $data['reason']);
+        $payloadHash = hash('sha256', (string) json_encode([
+            'order_id' => $orderId,
+            'expected_version' => $expectedVersion,
+            'reason' => $reason,
+            'customer_id' => $data['customer_id'] ?? null,
+            'customer_name' => isset($data['customer_name']) ? Customer::normalizeDisplayName((string) $data['customer_name']) : null,
+            'notes' => $data['notes'] ?? null,
+            'items' => $normalizedItems,
+        ]));
+
+        try {
+            return DB::transaction(function () use (
+                $orderId,
+                $idempotencyKey,
+                $payloadHash,
+                $expectedVersion,
+                $data,
+                $normalizedItems,
+                $reason,
+                $actor,
+                $ipAddress,
+                $userAgent,
+            ): array {
+                $existingKey = IdempotencyKey::query()
+                    ->where('actor_id', $actor->id)
+                    ->where('operation', IdempotencyKey::OP_ORDER_REVISE)
+                    ->where('idempotency_key', $idempotencyKey)
+                    ->lockForUpdate()
+                    ->first();
+
+                if ($existingKey !== null) {
+                    return $this->resolveExistingOrderKey($existingKey, $payloadHash);
+                }
+
+                $order = Order::query()->with(['items', 'reservations'])->lockForUpdate()->find($orderId);
+                if ($order === null) {
+                    return $this->error('NOT_FOUND', 'Pesanan tidak ditemukan.', 404);
+                }
+
+                if ($order->status !== Order::STATUS_CONFIRMED) {
+                    return $this->error(
+                        'INVALID_ORDER_STATUS',
+                        'Hanya pesanan berstatus confirmed yang dapat direvisi melalui endpoint ini.',
+                        422,
+                    );
+                }
+
+                if ((int) $order->version !== $expectedVersion) {
+                    return $this->versionConflict($order);
+                }
+
+                $newProductIds = array_column($normalizedItems, 'product_id');
+                if (count($newProductIds) !== count(array_unique($newProductIds))) {
+                    return $this->error(
+                        'DUPLICATE_ORDER_PRODUCT',
+                        'Produk yang sama tidak boleh muncul lebih dari satu kali dalam satu pesanan.',
+                        422,
+                    );
+                }
+
+                // Resolve customer if provided, otherwise keep existing snapshot
+                $customerUpdated = array_key_exists('customer_id', $data) || array_key_exists('customer_name', $data);
+                if ($customerUpdated) {
+                    $customerResolved = $this->resolveCustomer($data, requireCustomer: true);
+                    if (isset($customerResolved['error'])) {
+                        return $customerResolved;
+                    }
+                    $order->customer_id = $customerResolved['customer_id'];
+                    $order->customer_type = $customerResolved['customer_type'];
+                    $order->customer_name_snapshot = $customerResolved['customer_name_snapshot'];
+                }
+
+                $oldItemsByProduct = $order->items->keyBy('product_id');
+                $activeReservationsByProduct = $order->reservations
+                    ->where('status', StockReservation::STATUS_ACTIVE)
+                    ->groupBy('product_id')
+                    ->map(fn (Collection $group): int => (int) $group->sum('reserved_pieces'));
+
+                $unionProductIds = collect(array_merge(
+                    $oldItemsByProduct->keys()->all(),
+                    $newProductIds,
+                ))->unique()->sort()->values()->all();
+
+                $products = Product::query()
+                    ->whereIn('id', $unionProductIds)
+                    ->orderBy('id')
+                    ->lockForUpdate()
+                    ->get()
+                    ->keyBy('id');
+
+                $newLines = [];
+                $orderTotal = BigDecimal::zero();
+                $newReservedByProduct = [];
+
+                foreach ($normalizedItems as $input) {
+                    $pid = $input['product_id'];
+                    /** @var OrderItem|null $oldItem */
+                    $oldItem = $oldItemsByProduct->get($pid);
+                    /** @var Product|null $product */
+                    $product = $products->get($pid);
+
+                    if ($oldItem !== null && $oldItem->input_unit === $input['input_unit']) {
+                        // Preserve existing snapshot (unit price & conversion) for unchanged product + unit
+                        $piecesPerBox = (int) $oldItem->snapshot_pieces_per_box;
+                        $unitPrice = (string) $oldItem->unit_price_snapshot;
+                        $itemCodeSnapshot = $oldItem->item_code_snapshot;
+                        $productNameSnapshot = $oldItem->product_name_snapshot;
+                    } else {
+                        // New product or changed unit -> must be active & take current master price/conversion
+                        if ($product === null || ! $product->is_active) {
+                            return $this->error(
+                                'PRODUCT_INACTIVE',
+                                'Barang baru/yang diubah satuannya tidak aktif atau sudah dihapus.',
+                                422,
+                                ['product_id' => $pid],
+                            );
+                        }
+
+                        $piecesPerBox = (int) $product->pieces_per_box;
+                        $unitPrice = $input['input_unit'] === OrderItem::UNIT_BOX
+                            ? (string) $product->selling_price_box
+                            : (string) $product->selling_price_piece;
+                        $itemCodeSnapshot = $product->item_code;
+                        $productNameSnapshot = $product->name;
+
+                        if (
+                            ($input['expected_pieces_per_box'] !== null && $input['expected_pieces_per_box'] !== $piecesPerBox)
+                            || ($input['expected_unit_price'] !== null && $input['expected_unit_price'] !== $unitPrice)
+                        ) {
+                            return $this->error(
+                                'ORDER_SNAPSHOT_CONFLICT',
+                                'Harga jual atau isi dus master berubah sejak preview revisi. Muat ulang preview sebelum menyimpan.',
+                                409,
+                                [
+                                    'changes' => [[
+                                        'product_id' => $pid,
+                                        'item_code' => $itemCodeSnapshot,
+                                        'current_pieces_per_box' => $piecesPerBox,
+                                        'current_unit_price' => $unitPrice,
+                                    ]],
+                                ],
+                            );
+                        }
+                    }
+
+                    $totalPieces = $input['input_unit'] === OrderItem::UNIT_BOX
+                        ? $input['input_quantity'] * $piecesPerBox
+                        : $input['input_quantity'];
+                    $lineTotal = BelowCostEvaluator::multiplyDecimal($unitPrice, $input['input_quantity']);
+                    $orderTotal = $orderTotal->plus($lineTotal);
+
+                    $newLines[] = [
+                        'product_id' => $pid,
+                        'item_code_snapshot' => $itemCodeSnapshot,
+                        'product_name_snapshot' => $productNameSnapshot,
+                        'input_quantity' => $input['input_quantity'],
+                        'input_unit' => $input['input_unit'],
+                        'snapshot_pieces_per_box' => $piecesPerBox,
+                        'total_pieces' => $totalPieces,
+                        'unit_price_snapshot' => $unitPrice,
+                        'line_total' => $lineTotal,
+                    ];
+
+                    $newReservedByProduct[$pid] = $totalPieces;
+                }
+
+                // Verify availability without double-counting this order's own existing reservations
+                foreach ($unionProductIds as $pid) {
+                    $oldReserved = (int) ($activeReservationsByProduct->get($pid) ?? 0);
+                    $newReserved = (int) ($newReservedByProduct[$pid] ?? 0);
+
+                    if ($newReserved > $oldReserved) {
+                        /** @var Product|null $product */
+                        $product = $products->get($pid);
+                        $activeHolds = $product
+                            ? (int) StockHold::query()->where('product_id', $product->id)->active()->lockForUpdate()->sum('held_pieces')
+                            : 0;
+                        $availableExcludingSelf = ($product ? ((int) $product->sellable_stock - (int) $product->reserved_stock - $activeHolds) : 0) + $oldReserved;
+
+                        if ($newReserved > $availableExcludingSelf) {
+                            return $this->error(
+                                'INSUFFICIENT_AVAILABLE_STOCK',
+                                'Stok tersedia tidak mencukupi untuk penambahan jumlah pesanan.',
+                                422,
+                                [
+                                    'product_id' => $pid,
+                                    'available_including_own_booking' => $availableExcludingSelf,
+                                    'requested_pieces' => $newReserved,
+                                ],
+                            );
+                        }
+                    }
+                }
+
+                $now = now();
+
+                // Release all existing active reservations for this order and apply delta to products
+                foreach ($order->reservations->where('status', StockReservation::STATUS_ACTIVE) as $res) {
+                    $res->status = StockReservation::STATUS_RELEASED;
+                    $res->released_at = $now;
+                    $res->released_by = $actor->id;
+                    $res->release_reason = 'Revisi pesanan: '.$reason;
+                    $res->save();
+                }
+
+                foreach ($unionProductIds as $pid) {
+                    $oldReserved = (int) ($activeReservationsByProduct->get($pid) ?? 0);
+                    $newReserved = (int) ($newReservedByProduct[$pid] ?? 0);
+                    $delta = $newReserved - $oldReserved;
+
+                    if ($delta !== 0) {
+                        /** @var Product $product */
+                        $product = $products->get($pid);
+                        $product->reserved_stock = ((int) $product->reserved_stock) + $delta;
+                        $product->inventory_revision = ((int) ($product->inventory_revision ?? 1)) + 1;
+                        $product->save();
+
+                        InventoryBroadcaster::dispatchAfterCommit(
+                            $product->id,
+                            (int) $product->inventory_revision,
+                            'order_revised',
+                        );
+                    }
+                }
+
+                // Replace order_items and create active StockReservations for new lines
+                $order->items()->delete();
+                foreach ($newLines as $line) {
+                    /** @var OrderItem $createdItem */
+                    $createdItem = $order->items()->create($line);
+
+                    StockReservation::query()->create([
+                        'order_id' => $order->id,
+                        'order_item_id' => $createdItem->id,
+                        'product_id' => $createdItem->product_id,
+                        'owner_id' => $order->owner_id,
+                        'reserved_pieces' => (int) $createdItem->total_pieces,
+                        'status' => StockReservation::STATUS_ACTIVE,
+                    ]);
+                }
+
+                $order->total_amount = $orderTotal->toScale(2, RoundingMode::HalfUp)->__toString();
+                if (array_key_exists('notes', $data)) {
+                    $order->notes = $data['notes'] !== null ? trim((string) $data['notes']) : null;
+                }
+                $order->revision_reason = $reason;
+                $order->last_revised_at = $now;
+                $order->last_revised_by = $actor->id;
+                $order->version = ((int) $order->version) + 1;
+                $order->save();
+
+                AuditLog::query()->create([
+                    'actor_id' => $actor->id,
+                    'target_type' => 'order',
+                    'entity_id' => $order->id,
+                    'action' => 'order.revised',
+                    'changes' => [
+                        'order_number' => $order->order_number,
+                        'owner_id' => $order->owner_id,
+                        'reason' => $reason,
+                        'total_amount' => (string) $order->total_amount,
+                        'new_items' => $newLines,
+                    ],
+                    'ip_address' => $ipAddress,
+                    'user_agent' => $userAgent,
+                ]);
+
+                IdempotencyKey::query()->create([
+                    'actor_id' => $actor->id,
+                    'operation' => IdempotencyKey::OP_ORDER_REVISE,
+                    'idempotency_key' => $idempotencyKey,
+                    'payload_hash' => $payloadHash,
+                    'resource_type' => 'order',
+                    'resource_id' => $order->id,
+                ]);
+
+                $order->load(['owner', 'items']);
+
+                return [
+                    'order' => $order,
+                    'idempotent_replay' => false,
+                ];
+            });
+        } catch (QueryException $e) {
+            if ((string) $e->getCode() === '23000') {
+                $existingKey = IdempotencyKey::query()
+                    ->where('actor_id', $actor->id)
+                    ->where('operation', IdempotencyKey::OP_ORDER_REVISE)
+                    ->where('idempotency_key', $idempotencyKey)
+                    ->first();
+
+                if ($existingKey !== null) {
+                    return $this->resolveExistingOrderKey($existingKey, $payloadHash);
+                }
+            }
+
+            throw $e;
+        }
+    }
+
+    /**
+     * Admin cancels a draft or confirmed order, releasing any active bookings exactly once.
+     *
+     * @return array<string, mixed>
+     */
+    public function cancel(
+        int $orderId,
+        string $idempotencyKey,
+        int $expectedVersion,
+        string $reason,
+        User $actor,
+        ?string $ipAddress = null,
+        ?string $userAgent = null,
+    ): array {
+        $trimmedReason = trim($reason);
+        $payloadHash = hash('sha256', (string) json_encode([
+            'order_id' => $orderId,
+            'expected_version' => $expectedVersion,
+            'reason' => $trimmedReason,
+        ]));
+
+        try {
+            return DB::transaction(function () use (
+                $orderId,
+                $idempotencyKey,
+                $payloadHash,
+                $expectedVersion,
+                $trimmedReason,
+                $actor,
+                $ipAddress,
+                $userAgent,
+            ): array {
+                $existingKey = IdempotencyKey::query()
+                    ->where('actor_id', $actor->id)
+                    ->where('operation', IdempotencyKey::OP_ORDER_CANCEL)
+                    ->where('idempotency_key', $idempotencyKey)
+                    ->lockForUpdate()
+                    ->first();
+
+                if ($existingKey !== null) {
+                    return $this->resolveExistingOrderKey($existingKey, $payloadHash);
+                }
+
+                $order = Order::query()->with('reservations')->lockForUpdate()->find($orderId);
+                if ($order === null) {
+                    return $this->error('NOT_FOUND', 'Pesanan tidak ditemukan.', 404);
+                }
+
+                if (! in_array($order->status, [Order::STATUS_DRAFT, Order::STATUS_CONFIRMED], true)) {
+                    return $this->error('INVALID_ORDER_STATUS', 'Pesanan sudah dibatalkan atau sudah difinalisasi.', 422);
+                }
+
+                if ((int) $order->version !== $expectedVersion) {
+                    return $this->versionConflict($order);
+                }
+
+                $now = now();
+                $releasedSummary = [];
+
+                if ($order->status === Order::STATUS_CONFIRMED) {
+                    $activeReservations = $order->reservations->where('status', StockReservation::STATUS_ACTIVE);
+                    $productIds = $activeReservations->pluck('product_id')->unique()->sort()->values()->all();
+
+                    $products = Product::query()
+                        ->whereIn('id', $productIds)
+                        ->orderBy('id')
+                        ->lockForUpdate()
+                        ->get()
+                        ->keyBy('id');
+
+                    foreach ($activeReservations as $res) {
+                        /** @var Product|null $product */
+                        $product = $products->get($res->product_id);
+                        if ($product !== null) {
+                            $product->reserved_stock = max(0, ((int) $product->reserved_stock) - (int) $res->reserved_pieces);
+                            $product->inventory_revision = ((int) ($product->inventory_revision ?? 1)) + 1;
+                            $product->save();
+
+                            InventoryBroadcaster::dispatchAfterCommit(
+                                $product->id,
+                                (int) $product->inventory_revision,
+                                'order_cancelled',
+                            );
+                        }
+
+                        $res->status = StockReservation::STATUS_RELEASED;
+                        $res->released_at = $now;
+                        $res->released_by = $actor->id;
+                        $res->release_reason = $trimmedReason;
+                        $res->save();
+
+                        $releasedSummary[] = [
+                            'product_id' => $res->product_id,
+                            'released_pieces' => (int) $res->reserved_pieces,
+                        ];
+                    }
+                }
+
+                $order->status = Order::STATUS_CANCELLED;
+                $order->cancel_reason = $trimmedReason;
+                $order->cancelled_at = $now;
+                $order->cancelled_by = $actor->id;
+                $order->version = ((int) $order->version) + 1;
+                $order->save();
+
+                AuditLog::query()->create([
+                    'actor_id' => $actor->id,
+                    'target_type' => 'order',
+                    'entity_id' => $order->id,
+                    'action' => 'order.cancelled',
+                    'changes' => [
+                        'order_number' => $order->order_number,
+                        'owner_id' => $order->owner_id,
+                        'reason' => $trimmedReason,
+                        'released_reservations' => $releasedSummary,
+                    ],
+                    'ip_address' => $ipAddress,
+                    'user_agent' => $userAgent,
+                ]);
+
+                IdempotencyKey::query()->create([
+                    'actor_id' => $actor->id,
+                    'operation' => IdempotencyKey::OP_ORDER_CANCEL,
+                    'idempotency_key' => $idempotencyKey,
+                    'payload_hash' => $payloadHash,
+                    'resource_type' => 'order',
+                    'resource_id' => $order->id,
+                ]);
+
+                $order->load(['owner', 'items']);
+
+                return [
+                    'order' => $order,
+                    'idempotent_replay' => false,
+                ];
+            });
+        } catch (QueryException $e) {
+            if ((string) $e->getCode() === '23000') {
+                $existingKey = IdempotencyKey::query()
+                    ->where('actor_id', $actor->id)
+                    ->where('operation', IdempotencyKey::OP_ORDER_CANCEL)
+                    ->where('idempotency_key', $idempotencyKey)
+                    ->first();
+
+                if ($existingKey !== null) {
+                    return $this->resolveExistingOrderKey($existingKey, $payloadHash);
+                }
+            }
+
+            throw $e;
+        }
+    }
+
+    /**
+     * @param  array<int, array<string, mixed>>  $items
+     * @return list<array<string, mixed>>
+     */
+    private function normalizeInputItems(array $items): array
+    {
+        return array_map(static fn (array $item): array => [
+            'product_id' => (int) $item['product_id'],
+            'input_quantity' => (int) $item['input_quantity'],
+            'input_unit' => (string) $item['input_unit'],
+            'expected_pieces_per_box' => isset($item['expected_pieces_per_box']) ? (int) $item['expected_pieces_per_box'] : null,
+            'expected_unit_price' => isset($item['expected_unit_price']) && $item['expected_unit_price'] !== null
+                ? \App\Support\ProductNameMatcher::formatDecimal($item['expected_unit_price'])
+                : null,
+        ], $items);
+    }
+
+    /**
+     * @param  array<string, mixed>  $data
+     * @return array<string, mixed>
+     */
+    private function resolveCustomer(array $data, bool $requireCustomer): array
+    {
+        if (! empty($data['customer_id'])) {
+            $customer = Customer::query()->find((int) $data['customer_id']);
+            if ($customer === null || ! $customer->is_active) {
+                return $this->error(
+                    'CUSTOMER_INACTIVE',
+                    'Customer langganan tidak ditemukan atau berstatus nonaktif.',
+                    422,
+                );
+            }
+
+            return [
+                'customer_id' => $customer->id,
+                'customer_type' => Order::CUSTOMER_TYPE_MASTER,
+                'customer_name_snapshot' => $customer->name,
+            ];
+        }
+
+        $manualName = isset($data['customer_name']) && $data['customer_name'] !== null
+            ? Customer::normalizeDisplayName((string) $data['customer_name'])
+            : '';
+
+        if ($requireCustomer && $manualName === '') {
+            return $this->error(
+                'CUSTOMER_REQUIRED',
+                'Customer langganan atau nama customer manual wajib diisi.',
+                422,
+            );
+        }
+
+        return [
+            'customer_id' => null,
+            'customer_type' => Order::CUSTOMER_TYPE_MANUAL,
+            'customer_name_snapshot' => $manualName,
+        ];
+    }
+
+    /**
+     * @param  list<array<string, mixed>>  $normalizedItems
+     * @param  Collection<int, Product>  $products
+     * @return array<string, mixed>
+     */
+    private function buildItemsFromMaster(array $normalizedItems, Collection $products): array
+    {
+        $lines = [];
+        $orderTotal = BigDecimal::zero();
+
+        foreach ($normalizedItems as $input) {
+            /** @var Product|null $product */
+            $product = $products->get($input['product_id']);
+            if ($product === null || ! $product->is_active) {
+                return $this->error(
+                    'PRODUCT_INACTIVE',
+                    'Satu atau lebih barang tidak ditemukan, nonaktif, atau sudah dihapus.',
+                    422,
+                    ['product_id' => $input['product_id']],
+                );
+            }
+
+            $piecesPerBox = (int) $product->pieces_per_box;
+            $unitPrice = $input['input_unit'] === OrderItem::UNIT_BOX
+                ? (string) $product->selling_price_box
+                : (string) $product->selling_price_piece;
+
+            $totalPieces = $input['input_unit'] === OrderItem::UNIT_BOX
+                ? $input['input_quantity'] * $piecesPerBox
+                : $input['input_quantity'];
+
+            $lineTotal = BelowCostEvaluator::multiplyDecimal($unitPrice, $input['input_quantity']);
+            $orderTotal = $orderTotal->plus($lineTotal);
+
+            $lines[] = [
+                'product_id' => $product->id,
+                'item_code_snapshot' => $product->item_code,
+                'product_name_snapshot' => $product->name,
+                'input_quantity' => $input['input_quantity'],
+                'input_unit' => $input['input_unit'],
+                'snapshot_pieces_per_box' => $piecesPerBox,
+                'total_pieces' => $totalPieces,
+                'unit_price_snapshot' => $unitPrice,
+                'line_total' => $lineTotal,
+            ];
+        }
+
+        return [
+            'lines' => $lines,
+            'total_amount' => $orderTotal->toScale(2, RoundingMode::HalfUp)->__toString(),
+        ];
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function resolveExistingOrderKey(IdempotencyKey $existingKey, string $payloadHash): array
+    {
+        if ($existingKey->payload_hash !== $payloadHash) {
+            return $this->error(
+                'IDEMPOTENCY_CONFLICT',
+                'Idempotency key sudah digunakan dengan payload yang berbeda.',
+                409,
+            );
+        }
+
+        $order = Order::query()->with(['owner', 'items'])->findOrFail($existingKey->resource_id);
+
+        return [
+            'order' => $order,
+            'idempotent_replay' => true,
+        ];
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function versionConflict(Order $order): array
+    {
+        $order->load(['owner', 'items']);
+
+        return $this->error(
+            'VERSION_CONFLICT',
+            'Data pesanan telah berubah. Muat ulang data terbaru sebelum melanjutkan.',
+            409,
+            [
+                'current_version' => (int) $order->version,
+                'current_order' => $order->toApiArray(includeItems: true),
+            ],
+        );
+    }
+
+    /**
+     * @param  array<string, mixed>  $details
+     * @return array<string, mixed>
+     */
+    private function error(string $code, string $message, int $status, array $details = []): array
+    {
+        return [
+            'error' => [
+                'code' => $code,
+                'message' => $message,
+                'status' => $status,
+                'details' => $details,
+            ],
+        ];
+    }
+}

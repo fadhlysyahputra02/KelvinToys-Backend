@@ -3,9 +3,12 @@
 namespace App\Models;
 
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Database\Eloquent\SoftDeletes;
 
 class Product extends Model
 {
+    use SoftDeletes;
     /**
      * @var list<string>
      */
@@ -29,9 +32,34 @@ class Product extends Model
             'pieces_per_box' => 'integer',
             'selling_price_piece' => 'decimal:2',
             'selling_price_box' => 'decimal:2',
+            'sellable_stock' => 'integer',
+            'reserved_stock' => 'integer',
+            'unsellable_stock' => 'integer',
+            'latest_cost_piece' => 'decimal:2',
+            'has_stock_history' => 'boolean',
             'is_active' => 'boolean',
             'version' => 'integer',
+            'inventory_revision' => 'integer',
         ];
+    }
+
+    public function activeTemporaryHolds(): HasMany
+    {
+        return $this->hasMany(StockHold::class)
+            ->where('status', StockHold::STATUS_ACTIVE)
+            ->where('expires_at', '>', now());
+    }
+
+    public function activeTemporaryHeldStock(): int
+    {
+        if (array_key_exists('temp_reserved_stock', $this->attributes)) {
+            return (int) ($this->attributes['temp_reserved_stock'] ?? 0);
+        }
+
+        return (int) StockHold::query()
+            ->where('product_id', $this->id)
+            ->active()
+            ->sum('held_pieces');
     }
 
     public static function normalizeItemCode(string $itemCode): string
@@ -63,6 +91,79 @@ class Product extends Model
             'selling_price_box' => (string) $this->selling_price_box,
             'is_active' => (bool) $this->is_active,
             'version' => (int) $this->version,
+            'created_at' => $this->created_at?->toIso8601String(),
+            'updated_at' => $this->updated_at?->toIso8601String(),
+        ];
+    }
+
+    public function availableStock(?int $overrideTempHold = null): int
+    {
+        $tempHold = $overrideTempHold ?? $this->activeTemporaryHeldStock();
+
+        return (int) $this->sellable_stock - (int) $this->reserved_stock - $tempHold;
+    }
+
+    /**
+     * Sales-safe inventory summary: includes sellable/reserved/temp_reserved/available stock, never exposes unsellable or cost fields.
+     *
+     * @return array<string, mixed>
+     */
+    public function toSalesInventoryArray(): array
+    {
+        $tempHold = $this->activeTemporaryHeldStock();
+
+        return [
+            'id' => $this->id,
+            'item_code' => $this->item_code,
+            'name' => $this->name,
+            'pieces_per_box' => (int) $this->pieces_per_box,
+            'selling_price_piece' => (string) $this->selling_price_piece,
+            'selling_price_box' => (string) $this->selling_price_box,
+            'sellable_stock' => (int) $this->sellable_stock,
+            'reserved_stock' => (int) $this->reserved_stock,
+            'temp_reserved_stock' => $tempHold,
+            'available_stock' => $this->availableStock($tempHold),
+            'inventory_revision' => (int) ($this->inventory_revision ?? 1),
+            'is_active' => (bool) $this->is_active,
+        ];
+    }
+
+    /**
+     * Admin inventory summary: includes sellable_stock, reserved_stock, temp_reserved_stock, unsellable_stock, and nullable latest_cost_piece.
+     *
+     * @return array<string, mixed>
+     */
+    public function toAdminInventoryArray(): array
+    {
+        $tempHold = $this->activeTemporaryHeldStock();
+
+        return [
+            'id' => $this->id,
+            'item_code' => $this->item_code,
+            'name' => $this->name,
+            'pieces_per_box' => (int) $this->pieces_per_box,
+            'selling_price_piece' => (string) $this->selling_price_piece,
+            'selling_price_box' => (string) $this->selling_price_box,
+            'sellable_stock' => (int) $this->sellable_stock,
+            'reserved_stock' => (int) $this->reserved_stock,
+            'temp_reserved_stock' => $tempHold,
+            'available_stock' => $this->availableStock($tempHold),
+            'unsellable_stock' => (int) $this->unsellable_stock,
+            'latest_cost_piece' => $this->latest_cost_piece !== null ? (string) $this->latest_cost_piece : null,
+            'has_stock_history' => (bool) $this->has_stock_history,
+            'can_delete' => (int) $this->sellable_stock === 0
+                && (int) $this->reserved_stock === 0
+                && (int) $this->unsellable_stock === 0
+                && ! (bool) $this->has_stock_history,
+            'delete_block_reason' => ((int) $this->sellable_stock !== 0
+                || (int) $this->reserved_stock !== 0
+                || (int) $this->unsellable_stock !== 0
+                || (bool) $this->has_stock_history)
+                ? 'Barang sudah memiliki stok atau riwayat penggunaan.'
+                : null,
+            'is_active' => (bool) $this->is_active,
+            'version' => (int) $this->version,
+            'inventory_revision' => (int) ($this->inventory_revision ?? 1),
             'created_at' => $this->created_at?->toIso8601String(),
             'updated_at' => $this->updated_at?->toIso8601String(),
         ];
