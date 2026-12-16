@@ -9,6 +9,7 @@ class StockMovement extends Model
 {
     public const BUCKET_SELLABLE = 'sellable';
     public const BUCKET_UNSELLABLE = 'unsellable';
+    public const BUCKET_RETURN_PENDING_INSPECTION = 'return_pending_inspection';
 
     public const UPDATED_AT = null;
 

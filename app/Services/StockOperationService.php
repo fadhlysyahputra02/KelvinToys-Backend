@@ -272,7 +272,7 @@ class StockOperationService
                     'product' => $product,
                     'idempotent_replay' => false,
                 ];
-            });
+            }, 3);
         } catch (QueryException $e) {
             if ((string) $e->getCode() === '23000') {
                 $existing = StockOperation::query()
@@ -481,7 +481,7 @@ class StockOperationService
                     'product' => $product,
                     'idempotent_replay' => false,
                 ];
-            });
+            }, 3);
         } catch (QueryException $e) {
             if ((string) $e->getCode() === '23000') {
                 $existing = StockOperation::query()

@@ -551,3 +551,49 @@ Endpoint orkestrasi untuk membuat barang baru beserta modal opsional dan stok aw
   - `POST /api/v1/admin/orders/{id}/finalize` (`administrator` saja, idempotent, diskon nominal per baris, pembayaran lunas `cash` | `transfer` | `mixed`, snapshot modal & profit)
   - `GET /api/v1/sales` & `GET /api/v1/sales/{id}` (`sales` hanya melihat miliknya tanpa field modal/profit)
 - **Kontrak lengkap:** Lihat [`docs/frontend-finalization-handoff.md`](frontend-finalization-handoff.md).
+
+---
+
+## 15. Endpoint Data Invoice & Aktivitas Invoice (Tahap 6A)
+
+- **Auth:** `administrator` saja (`sales` ditolak `403 FORBIDDEN`).
+- **Endpoints:**
+  - `GET /api/v1/admin/sales/{id}/invoice` (mengambil payload invoice final dari snapshot tanpa nomor SI, tanpa modal/HPP/profit, dan seluruh item terurut deterministik)
+  - `GET /api/v1/admin/orders/{id}/invoice` (lookup berdasarkan `order_id`; mengembalikan `422 ORDER_NOT_FINALIZED` jika belum final)
+  - `POST /api/v1/admin/sales/{id}/invoice-events` (audit aksi `print_requested` | `download_requested` dengan `physical_print_confirmed: false`)
+- **Kontrak lengkap:** Lihat [`docs/frontend-invoice-handoff.md`](frontend-invoice-handoff.md).
+
+---
+
+## 16. Endpoint Retur Penjualan, Refund Manual, & Pemeriksaan Barang (Tahap 6B)
+
+- **Auth:** Mutasi & bukti retur khusus `administrator`; `GET /api/v1/returns*` tersedia bagi `sales` (miliknya saja, tanpa modal/HPP).
+- **Endpoints:**
+  - `GET /api/v1/admin/returns/returnable-sales` & `GET /api/v1/admin/sales/{id}/returnable`
+  - `POST /api/v1/admin/sales/{id}/returns/preview` & `POST /api/v1/admin/sales/{id}/returns`
+  - `GET /api/v1/returns` & `GET /api/v1/returns/{id}`
+  - `POST /api/v1/admin/returns/{id}/refund` & `POST /api/v1/admin/returns/{id}/inspect`
+  - `GET /api/v1/admin/returns/{id}/receipt` (`document_title: "Bukti Retur"`, tanpa modal/HPP)
+- **Kontrak lengkap:** Lihat [`docs/frontend-returns-handoff.md`](frontend-returns-handoff.md).
+
+---
+
+## 17. Endpoint Laporan Penjualan, Pembayaran/Refund, & Laba Kotor (Tahap 7A)
+
+- **Auth:** `administrator` saja (`sales` ditolak `403 FORBIDDEN`).
+- **Endpoints:**
+  - `GET /api/v1/admin/reports/summary` (ringkasan laba kotor, pergerakan pembayaran/refund, dan `current_pending_refunds`)
+  - `GET /api/v1/admin/reports/trends` (`grouping=day|month`)
+  - `GET /api/v1/admin/reports/by-sales` (rekap per `sales_owner_id`)
+  - `GET /api/v1/admin/reports/by-product` (rekap per `product_id` stabil, paginated)
+  - `GET /api/v1/admin/reports/sales` & `GET /api/v1/admin/reports/returns` (detail paginated)
+- **Kontrak lengkap:** Lihat [`docs/frontend-reports-handoff.md`](frontend-reports-handoff.md).
+
+---
+
+## 18. Endpoint Request Recovery Lookup (Jaringan Terputus)
+
+- **Endpoint:** `GET /api/v1/recovery/operations?operation={operation}&idempotency_key={key}` (`auth:sanctum`, `auth.session_valid`, `throttle:recovery-lookup`).
+- **Actor & Role Scope:** Hanya mengembalikan riwayat milik actor yang sedang login tanpa modal/HPP untuk role `sales`; operasi khusus admin ditolak `403 FORBIDDEN` bila dipanggil `sales`.
+- **Status:** `succeeded` | `resource_deleted` | `expired` | `unknown` (`safe_to_assume_not_processed: false`).
+- **Kontrak lengkap & matriks seluruh mutasi:** Lihat [`docs/frontend-recovery-handoff.md`](frontend-recovery-handoff.md).

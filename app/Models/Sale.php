@@ -17,6 +17,7 @@ class Sale extends Model
         'sale_number',
         'order_id',
         'sales_owner_id',
+        'sales_owner_name_snapshot',
         'finalized_by',
         'customer_id',
         'customer_type',
@@ -81,6 +82,11 @@ class Sale extends Model
     public function payment(): HasOne
     {
         return $this->hasOne(SalePayment::class);
+    }
+
+    public function returns(): HasMany
+    {
+        return $this->hasMany(SalesReturn::class)->orderBy('id');
     }
 
     /**

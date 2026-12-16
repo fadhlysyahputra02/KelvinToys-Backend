@@ -18,7 +18,7 @@ class EnsureValidAuthSession
         if ($user === null) {
             return ApiResponse::error(
                 'UNAUTHENTICATED',
-                'Autentikasi diperlukan.',
+                'Sesi Anda telah berakhir. Silakan masuk kembali.',
                 401,
             );
         }
@@ -31,7 +31,7 @@ class EnsureValidAuthSession
 
             return ApiResponse::error(
                 'ACCOUNT_DISABLED',
-                'Akun Anda sedang dinonaktifkan.',
+                'Akun Anda sedang dinonaktifkan. Hubungi administrator.',
                 401,
             );
         }
@@ -46,7 +46,7 @@ class EnsureValidAuthSession
 
             return ApiResponse::error(
                 'SESSION_REPLACED',
-                'Sesi tidak lagi berlaku karena akun digunakan untuk login ulang atau diperbarui.',
+                'Akun ini digunakan untuk masuk di perangkat lain.',
                 401,
             );
         }

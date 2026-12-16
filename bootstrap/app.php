@@ -47,7 +47,7 @@ return Application::configure(basePath: dirname(__DIR__))
 
             return ApiResponse::error(
                 'VALIDATION_ERROR',
-                'Data yang dikirim tidak valid.',
+                'Data yang dikirim belum valid. Periksa kembali isian Anda.',
                 422,
                 $e->errors(),
             );
@@ -60,7 +60,7 @@ return Application::configure(basePath: dirname(__DIR__))
 
             return ApiResponse::error(
                 'UNAUTHENTICATED',
-                'Autentikasi diperlukan atau sesi telah berakhir.',
+                'Sesi Anda telah berakhir. Silakan masuk kembali.',
                 401,
             );
         });
@@ -72,7 +72,7 @@ return Application::configure(basePath: dirname(__DIR__))
 
             return ApiResponse::error(
                 'FORBIDDEN',
-                'Anda tidak memiliki hak akses untuk tindakan ini.',
+                'Anda tidak memiliki izin untuk melakukan tindakan ini.',
                 403,
             );
         });
@@ -84,7 +84,7 @@ return Application::configure(basePath: dirname(__DIR__))
 
             return ApiResponse::error(
                 'RATE_LIMITED',
-                'Terlalu banyak permintaan. Silakan coba lagi nanti.',
+                'Terlalu banyak percobaan. Tunggu sebentar lalu coba lagi.',
                 429,
             );
         });
@@ -96,7 +96,7 @@ return Application::configure(basePath: dirname(__DIR__))
 
             return ApiResponse::error(
                 'NOT_FOUND',
-                'Resource tidak ditemukan.',
+                'Data yang diminta tidak ditemukan.',
                 404,
             );
         });
@@ -109,7 +109,7 @@ return Application::configure(basePath: dirname(__DIR__))
             if ($e->getStatusCode() === 419) {
                 return ApiResponse::error(
                     'CSRF_TOKEN_MISMATCH',
-                    'CSRF token tidak valid atau sesi telah kedaluwarsa.',
+                    'Sesi halaman telah berakhir. Muat ulang halaman lalu coba lagi.',
                     419,
                 );
             }

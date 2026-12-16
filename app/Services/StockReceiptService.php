@@ -227,7 +227,7 @@ class StockReceiptService
                     'receipt' => $receipt,
                     'idempotent_replay' => false,
                 ];
-            });
+            }, 3);
         } catch (QueryException $e) {
             // Handle rare concurrent insert race on unique idempotency_key
             if ((string) $e->getCode() === '23000') {

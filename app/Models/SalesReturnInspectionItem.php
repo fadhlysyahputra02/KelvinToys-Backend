@@ -1,0 +1,62 @@
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
+
+class SalesReturnInspectionItem extends Model
+{
+    public const UPDATED_AT = null;
+
+    protected $fillable = [
+        'sales_return_inspection_id',
+        'sales_return_item_id',
+        'product_id',
+        'sellable_pieces',
+        'unsellable_pieces',
+        'condition_notes',
+    ];
+
+    protected function casts(): array
+    {
+        return [
+            'sales_return_inspection_id' => 'integer',
+            'sales_return_item_id' => 'integer',
+            'product_id' => 'integer',
+            'sellable_pieces' => 'integer',
+            'unsellable_pieces' => 'integer',
+            'created_at' => 'datetime',
+        ];
+    }
+
+    public function inspection(): BelongsTo
+    {
+        return $this->belongsTo(SalesReturnInspection::class, 'sales_return_inspection_id');
+    }
+
+    public function returnItem(): BelongsTo
+    {
+        return $this->belongsTo(SalesReturnItem::class, 'sales_return_item_id');
+    }
+
+    public function product(): BelongsTo
+    {
+        return $this->belongsTo(Product::class)->withTrashed();
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function toApiArray(): array
+    {
+        return [
+            'id' => $this->id,
+            'sales_return_item_id' => (int) $this->sales_return_item_id,
+            'product_id' => (int) $this->product_id,
+            'sellable_pieces' => (int) $this->sellable_pieces,
+            'unsellable_pieces' => (int) $this->unsellable_pieces,
+            'condition_notes' => $this->condition_notes,
+        ];
+    }
+}

@@ -16,7 +16,7 @@ class EnsureRole
         if ($user === null) {
             return ApiResponse::error(
                 'UNAUTHENTICATED',
-                'Autentikasi diperlukan.',
+                'Sesi Anda telah berakhir. Silakan masuk kembali.',
                 401,
             );
         }
@@ -24,7 +24,7 @@ class EnsureRole
         if (! in_array($user->role, $roles, true)) {
             return ApiResponse::error(
                 'FORBIDDEN',
-                'Anda tidak memiliki hak akses untuk tindakan ini.',
+                'Anda tidak memiliki izin untuk melakukan tindakan ini.',
                 403,
             );
         }

@@ -329,7 +329,7 @@ class DraftHoldService
                     'server_time' => $now->toIso8601String(),
                     'idempotent_replay' => false,
                 ];
-            });
+            }, 3);
         } catch (QueryException $e) {
             if ((string) $e->getCode() === '23000') {
                 $existingKey = IdempotencyKey::query()
@@ -708,7 +708,7 @@ class DraftHoldService
                     'server_time' => $now->toIso8601String(),
                     'idempotent_replay' => false,
                 ];
-            });
+            }, 3);
         } catch (QueryException $e) {
             if ((string) $e->getCode() === '23000') {
                 $existingKey = IdempotencyKey::query()

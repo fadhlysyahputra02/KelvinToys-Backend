@@ -558,7 +558,7 @@ class InventoryAndCostTest extends TestCase
     public function test_concurrent_restock_processes_do_not_lose_updates_on_mysql(): void
     {
         if (config('database.default') !== 'mysql') {
-            $this->markTestSkipped('Real multi-process concurrency test runs against MySQL only.');
+            $this->markTestSkipped('Sequential MySQL restock consistency test runs against MySQL only.');
         }
 
         // Note: RefreshDatabase wraps each test in an uncommitted transaction.

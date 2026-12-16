@@ -1,7 +1,10 @@
 <?php
 
+use App\Http\Controllers\Api\V1\Admin\AdminReportController;
+use App\Http\Controllers\Api\V1\Admin\AdminReturnController;
 use App\Http\Controllers\Api\V1\Admin\CustomerController as AdminCustomerController;
 use App\Http\Controllers\Api\V1\Admin\InventoryController as AdminInventoryController;
+use App\Http\Controllers\Api\V1\Admin\InvoiceController as AdminInvoiceController;
 use App\Http\Controllers\Api\V1\Admin\OrderController as AdminOrderController;
 use App\Http\Controllers\Api\V1\Admin\OrderFinalizeController;
 use App\Http\Controllers\Api\V1\Admin\ProductController as AdminProductController;
@@ -17,6 +20,8 @@ use App\Http\Controllers\Api\V1\InventoryController;
 use App\Http\Controllers\Api\V1\OrderController;
 use App\Http\Controllers\Api\V1\ProductBookingController;
 use App\Http\Controllers\Api\V1\ProductController;
+use App\Http\Controllers\Api\V1\RecoveryController;
+use App\Http\Controllers\Api\V1\ReturnController;
 use App\Http\Controllers\Api\V1\SaleController;
 use App\Models\User;
 use Illuminate\Support\Facades\Route;
@@ -105,6 +110,44 @@ Route::prefix('v1')->group(function (): void {
             Route::post('/{id}/cancel', [AdminOrderController::class, 'cancel'])->whereNumber('id');
             Route::post('/{id}/finalize-preview', [OrderFinalizeController::class, 'preview'])->whereNumber('id');
             Route::post('/{id}/finalize', [OrderFinalizeController::class, 'finalize'])->whereNumber('id');
+            Route::get('/{id}/invoice', [AdminInvoiceController::class, 'showByOrder'])->whereNumber('id');
+        });
+
+    Route::prefix('admin/sales')
+        ->middleware(['auth:sanctum', 'auth.session_valid', 'role:'.User::ROLE_ADMINISTRATOR, 'throttle:admin-sensitive'])
+        ->group(function (): void {
+            Route::get('/{id}/invoice', [AdminInvoiceController::class, 'showBySale'])->whereNumber('id');
+            Route::post('/{id}/invoice-events', [AdminInvoiceController::class, 'recordEvent'])->whereNumber('id');
+            Route::get('/{id}/returnable', [AdminReturnController::class, 'returnableSale'])->whereNumber('id');
+            Route::post('/{id}/returns/preview', [AdminReturnController::class, 'preview'])->whereNumber('id');
+            Route::post('/{id}/returns', [AdminReturnController::class, 'store'])->whereNumber('id');
+        });
+
+    Route::prefix('admin/returns')
+        ->middleware(['auth:sanctum', 'auth.session_valid', 'role:'.User::ROLE_ADMINISTRATOR, 'throttle:admin-sensitive'])
+        ->group(function (): void {
+            Route::get('/returnable-sales', [AdminReturnController::class, 'returnableSales']);
+            Route::post('/{id}/refund', [AdminReturnController::class, 'refund'])->whereNumber('id');
+            Route::post('/{id}/inspect', [AdminReturnController::class, 'inspect'])->whereNumber('id');
+            Route::get('/{id}/receipt', [AdminReturnController::class, 'receipt'])->whereNumber('id');
+        });
+
+    Route::prefix('admin/reports')
+        ->middleware(['auth:sanctum', 'auth.session_valid', 'role:'.User::ROLE_ADMINISTRATOR, 'throttle:admin-sensitive'])
+        ->group(function (): void {
+            Route::get('/summary', [AdminReportController::class, 'summary']);
+            Route::get('/trends', [AdminReportController::class, 'trends']);
+            Route::get('/by-sales', [AdminReportController::class, 'bySales']);
+            Route::get('/by-product', [AdminReportController::class, 'byProduct']);
+            Route::get('/sales', [AdminReportController::class, 'sales']);
+            Route::get('/returns', [AdminReportController::class, 'returns']);
+        });
+
+    Route::prefix('returns')
+        ->middleware(['auth:sanctum', 'auth.session_valid'])
+        ->group(function (): void {
+            Route::get('/', [ReturnController::class, 'index']);
+            Route::get('/{id}', [ReturnController::class, 'show'])->whereNumber('id');
         });
 
     Route::prefix('sales')
@@ -119,6 +162,12 @@ Route::prefix('v1')->group(function (): void {
         ->group(function (): void {
             Route::get('/', [CustomerController::class, 'index']);
             Route::get('/{id}', [CustomerController::class, 'show'])->whereNumber('id');
+        });
+
+    Route::prefix('recovery')
+        ->middleware(['auth:sanctum', 'auth.session_valid', 'throttle:recovery-lookup'])
+        ->group(function (): void {
+            Route::get('/operations', [RecoveryController::class, 'showOperation']);
         });
 
     Route::prefix('admin/customers')

@@ -264,6 +264,7 @@ class FinalizationService
                     'sale_number' => 'SL-'.$now->format('YmdHis').'-'.strtoupper(Str::random(6)),
                     'order_id' => $order->id,
                     'sales_owner_id' => $order->owner_id,
+                    'sales_owner_name_snapshot' => $order->owner?->name,
                     'finalized_by' => $actor->id,
                     'customer_id' => $order->customer_id,
                     'customer_type' => $order->customer_type,
@@ -395,7 +396,7 @@ class FinalizationService
                     'sale' => $sale,
                     'idempotent_replay' => false,
                 ];
-            });
+            }, 3);
         } catch (QueryException $e) {
             if ((string) $e->getCode() === '23000') {
                 $existingKey = IdempotencyKey::query()

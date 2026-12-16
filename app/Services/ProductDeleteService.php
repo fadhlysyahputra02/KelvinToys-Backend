@@ -7,6 +7,8 @@ use App\Models\OrderItem;
 use App\Models\Product;
 use App\Models\ProductCostHistory;
 use App\Models\SaleItem;
+use App\Models\SalesReturnInspectionItem;
+use App\Models\SalesReturnItem;
 use App\Models\StockHold;
 use App\Models\StockMovement;
 use App\Models\StockOperation;
@@ -36,6 +38,10 @@ class ProductDeleteService
 
         if ((int) $product->unsellable_stock !== 0) {
             $reasons[] = 'unsellable_stock_non_zero';
+        }
+
+        if ((int) ($product->return_pending_inspection_stock ?? 0) !== 0) {
+            $reasons[] = 'return_pending_inspection_stock_non_zero';
         }
 
         if ((bool) $product->has_stock_history) {
@@ -68,6 +74,14 @@ class ProductDeleteService
 
         if (SaleItem::query()->where('product_id', $product->id)->exists()) {
             $reasons[] = 'has_sale_items';
+        }
+
+        if (SalesReturnItem::query()->where('product_id', $product->id)->exists()) {
+            $reasons[] = 'has_sales_return_items';
+        }
+
+        if (SalesReturnInspectionItem::query()->where('product_id', $product->id)->exists()) {
+            $reasons[] = 'has_sales_return_inspection_items';
         }
 
         return [

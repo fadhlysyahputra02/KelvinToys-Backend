@@ -401,4 +401,36 @@ class DraftHoldAndRealtimeTest extends TestCase
             StockHold::query()->where('order_id', $orderId)->firstOrFail()->status
         );
     }
+
+    public function test_broadcast_failure_after_commit_does_not_fail_committed_hold_mutation(): void
+    {
+        Event::listen(InventoryAvailabilityChanged::class, static function (): void {
+            throw new \RuntimeException('Simulated Reverb connection refused');
+        });
+
+        $sales = User::factory()->sales()->create();
+        $salesToken = $sales->createToken('s-bc-fail')->plainTextToken;
+        $product = $this->createProduct(['item_code' => 'KT-BC-FAIL', 'sellable_stock' => 10]);
+
+        $draft = $this->withToken($salesToken)
+            ->postJson('/api/v1/orders', ['idempotency_key' => 'bc-fail-create'])
+            ->assertStatus(201);
+        $orderId = (int) $draft->json('data.order.id');
+
+        $this->withToken($salesToken)
+            ->putJson("/api/v1/orders/{$orderId}/hold-line", [
+                'idempotency_key' => 'bc-fail-hold',
+                'version' => 1,
+                'product_id' => $product->id,
+                'input_quantity' => 3,
+                'input_unit' => 'pcs',
+            ])
+            ->assertOk()
+            ->assertJsonPath('data.order.items.0.total_pieces', 3);
+
+        $this->assertSame(
+            3,
+            (int) StockHold::query()->where('order_id', $orderId)->active()->sum('held_pieces')
+        );
+    }
 }

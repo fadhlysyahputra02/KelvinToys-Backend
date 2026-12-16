@@ -35,6 +35,7 @@ class Product extends Model
             'sellable_stock' => 'integer',
             'reserved_stock' => 'integer',
             'unsellable_stock' => 'integer',
+            'return_pending_inspection_stock' => 'integer',
             'latest_cost_piece' => 'decimal:2',
             'has_stock_history' => 'boolean',
             'is_active' => 'boolean',
@@ -149,15 +150,18 @@ class Product extends Model
             'temp_reserved_stock' => $tempHold,
             'available_stock' => $this->availableStock($tempHold),
             'unsellable_stock' => (int) $this->unsellable_stock,
+            'return_pending_inspection_stock' => (int) ($this->return_pending_inspection_stock ?? 0),
             'latest_cost_piece' => $this->latest_cost_piece !== null ? (string) $this->latest_cost_piece : null,
             'has_stock_history' => (bool) $this->has_stock_history,
             'can_delete' => (int) $this->sellable_stock === 0
                 && (int) $this->reserved_stock === 0
                 && (int) $this->unsellable_stock === 0
+                && (int) ($this->return_pending_inspection_stock ?? 0) === 0
                 && ! (bool) $this->has_stock_history,
             'delete_block_reason' => ((int) $this->sellable_stock !== 0
                 || (int) $this->reserved_stock !== 0
                 || (int) $this->unsellable_stock !== 0
+                || (int) ($this->return_pending_inspection_stock ?? 0) !== 0
                 || (bool) $this->has_stock_history)
                 ? 'Barang sudah memiliki stok atau riwayat penggunaan.'
                 : null,

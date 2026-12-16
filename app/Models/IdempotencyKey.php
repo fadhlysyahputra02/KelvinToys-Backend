@@ -15,6 +15,9 @@ class IdempotencyKey extends Model
     public const OP_DRAFT_HOLD_LINE = 'orders.hold_line';
     public const OP_DRAFT_HOLD_REACQUIRE = 'orders.hold_reacquire';
     public const OP_ORDER_FINALIZE = 'orders.finalize';
+    public const OP_RETURN_CREATE = 'returns.create';
+    public const OP_RETURN_REFUND = 'returns.refund';
+    public const OP_RETURN_INSPECT = 'returns.inspect';
 
     public const UPDATED_AT = null;
 
