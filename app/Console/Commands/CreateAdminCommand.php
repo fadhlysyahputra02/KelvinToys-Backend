@@ -3,6 +3,7 @@
 namespace App\Console\Commands;
 
 use App\Models\AuditLog;
+use App\Models\Store;
 use App\Models\User;
 use Illuminate\Console\Command;
 use Illuminate\Support\Facades\DB;
@@ -22,7 +23,7 @@ class CreateAdminCommand extends Command
      *
      * @var string
      */
-    protected $description = 'Buat akun administrator baru secara interaktif dengan input password tersembunyi';
+    protected $description = 'Buat akun administrator di toko pertama secara interaktif dengan input password tersembunyi';
 
     /**
      * Execute the console command.
@@ -54,7 +55,15 @@ class CreateAdminCommand extends Command
         }
 
         $admin = DB::transaction(function () use ($name, $username, $password): User {
-            $user = new User();
+            // Instalasi kosong: toko pertama dibuat dari nama toko di konfigurasi.
+            $store = Store::query()->orderBy('id')->first()
+                ?? Store::query()->create([
+                    'name' => trim((string) config('invoice.store.name', 'Kelvin Toys')) ?: 'Kelvin Toys',
+                    'is_active' => true,
+                ]);
+
+            $user = new User;
+            $user->store_id = $store->id;
             $user->name = $name;
             $user->username = $username;
             $user->password = $password;
@@ -64,6 +73,7 @@ class CreateAdminCommand extends Command
             $user->save();
 
             AuditLog::query()->create([
+                'store_id' => $store->id,
                 'actor_id' => $user->id,
                 'target_id' => $user->id,
                 'action' => 'admin.bootstrapped',

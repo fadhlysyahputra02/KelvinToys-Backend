@@ -2,12 +2,16 @@
 
 namespace App\Models;
 
+use App\Models\Concerns\BelongsToStore;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
 class SalePayment extends Model
 {
+    use BelongsToStore;
+
     protected $fillable = [
+        'store_id',
         'sale_id',
         'payment_method',
         'transfer_amount',

@@ -13,12 +13,12 @@ class InventoryAvailabilityChanged implements ShouldBroadcastNow
     use Dispatchable, InteractsWithSockets, SerializesModels;
 
     public function __construct(
+        public readonly int $storeId,
         public readonly int $productId,
         public readonly int $inventoryRevision,
         public readonly string $reason,
         public readonly string $serverTime,
-    ) {
-    }
+    ) {}
 
     /**
      * @return array<int, PrivateChannel>
@@ -26,8 +26,8 @@ class InventoryAvailabilityChanged implements ShouldBroadcastNow
     public function broadcastOn(): array
     {
         return [
-            new PrivateChannel('inventory.updates'),
-            new PrivateChannel('inventory.product.'.$this->productId),
+            new PrivateChannel('store.'.$this->storeId.'.inventory.updates'),
+            new PrivateChannel('store.'.$this->storeId.'.inventory.product.'.$this->productId),
         ];
     }
 

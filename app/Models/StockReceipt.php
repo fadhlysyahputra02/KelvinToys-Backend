@@ -2,18 +2,23 @@
 
 namespace App\Models;
 
+use App\Models\Concerns\BelongsToStore;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 
 class StockReceipt extends Model
 {
+    use BelongsToStore;
+
     public const TYPE_INITIAL_STOCK = 'initial_stock';
+
     public const TYPE_RESTOCK = 'restock';
 
     public const UPDATED_AT = null;
 
     protected $fillable = [
+        'store_id',
         'receipt_number',
         'type',
         'idempotency_key',

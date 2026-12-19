@@ -18,8 +18,7 @@ class StockOperationController extends Controller
 {
     public function __construct(
         private readonly StockOperationService $operationService,
-    ) {
-    }
+    ) {}
 
     public function index(Request $request): JsonResponse
     {
@@ -116,7 +115,7 @@ class StockOperationController extends Controller
             'expected_system_balance' => ['required', 'integer', 'min:0', 'max:100000000'],
             'reason' => ['required', 'string', 'min:3', 'max:500'],
             'external_reference' => ['nullable', 'string', 'max:120'],
-            'correction_of_operation_id' => ['nullable', 'integer', 'min:1', Rule::exists('stock_operations', 'id')],
+            'correction_of_operation_id' => ['nullable', 'integer', 'min:1', Rule::exists('stock_operations', 'id')->where('store_id', $request->user()->store_id)],
         ]);
 
         /** @var User $actor */
@@ -143,7 +142,7 @@ class StockOperationController extends Controller
             'expected_pieces_per_box' => ['nullable', 'integer', 'min:1', 'max:1000000'],
             'reason' => ['required', 'string', 'min:3', 'max:500'],
             'external_reference' => ['nullable', 'string', 'max:120'],
-            'correction_of_operation_id' => ['nullable', 'integer', 'min:1', Rule::exists('stock_operations', 'id')],
+            'correction_of_operation_id' => ['nullable', 'integer', 'min:1', Rule::exists('stock_operations', 'id')->where('store_id', $request->user()->store_id)],
         ]);
 
         /** @var User $actor */

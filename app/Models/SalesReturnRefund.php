@@ -2,18 +2,24 @@
 
 namespace App\Models;
 
+use App\Models\Concerns\BelongsToStore;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
 class SalesReturnRefund extends Model
 {
+    use BelongsToStore;
+
     public const METHOD_CASH = 'cash';
+
     public const METHOD_TRANSFER = 'transfer';
+
     public const METHOD_MIXED = 'mixed';
 
     public const UPDATED_AT = null;
 
     protected $fillable = [
+        'store_id',
         'refund_number',
         'sales_return_id',
         'refund_method',

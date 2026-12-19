@@ -461,6 +461,7 @@ class ReportTest extends TestCase
             ['product' => $p2, 'qty' => 4, 'unit' => 'pcs'],
         ], $saleDateUtc);
         DB::table('sale_payments')->insert([
+            'store_id' => $sale1->store_id,
             'sale_id' => $sale1->id,
             'payment_method' => 'cash',
             'transfer_amount' => '0.00',

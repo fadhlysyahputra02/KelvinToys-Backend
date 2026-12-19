@@ -15,9 +15,7 @@ use Illuminate\Http\Request;
 
 class AdminReturnController extends Controller
 {
-    public function __construct(private readonly ReturnService $returnService)
-    {
-    }
+    public function __construct(private readonly ReturnService $returnService) {}
 
     public function returnableSales(Request $request): JsonResponse
     {
@@ -308,7 +306,7 @@ class AdminReturnController extends Controller
         return ApiResponse::success([
             'document_title' => 'Bukti Retur',
             'store' => [
-                'name' => (string) config('invoice.store.name', 'Kelvin Toys'),
+                'name' => (string) ($salesReturn->store?->name ?? config('invoice.store.name', 'Kelvin Toys')),
                 'address' => config('invoice.store.address'),
                 'phone' => config('invoice.store.phone'),
             ],

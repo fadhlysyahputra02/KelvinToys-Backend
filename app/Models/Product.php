@@ -2,17 +2,21 @@
 
 namespace App\Models;
 
+use App\Models\Concerns\BelongsToStore;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\SoftDeletes;
 
 class Product extends Model
 {
+    use BelongsToStore;
     use SoftDeletes;
+
     /**
      * @var list<string>
      */
     protected $fillable = [
+        'store_id',
         'item_code',
         'name',
         'normalized_name',

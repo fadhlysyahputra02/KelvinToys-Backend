@@ -2,18 +2,24 @@
 
 namespace App\Models;
 
+use App\Models\Concerns\BelongsToStore;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
 class ProductCostHistory extends Model
 {
+    use BelongsToStore;
+
     public const SOURCE_INITIAL_STOCK = 'initial_stock';
+
     public const SOURCE_RESTOCK = 'restock';
+
     public const SOURCE_MANUAL_ADJUSTMENT = 'manual_adjustment';
 
     public const UPDATED_AT = null;
 
     protected $fillable = [
+        'store_id',
         'product_id',
         'cost_before',
         'cost_after',

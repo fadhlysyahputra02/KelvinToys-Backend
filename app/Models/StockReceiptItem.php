@@ -2,17 +2,22 @@
 
 namespace App\Models;
 
+use App\Models\Concerns\BelongsToStore;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
 class StockReceiptItem extends Model
 {
+    use BelongsToStore;
+
     public const UNIT_PCS = 'pcs';
+
     public const UNIT_BOX = 'box';
 
     public const UPDATED_AT = null;
 
     protected $fillable = [
+        'store_id',
         'stock_receipt_id',
         'product_id',
         'input_quantity',

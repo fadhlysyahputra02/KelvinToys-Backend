@@ -16,6 +16,11 @@ class ReportService
         return (string) config('reports.business_timezone', 'Asia/Jakarta');
     }
 
+    private function currentStoreId(): ?int
+    {
+        return Product::currentStoreId();
+    }
+
     public function maxRangeDays(): int
     {
         return max(1, (int) config('reports.max_range_days', 366));
@@ -52,6 +57,7 @@ class ReportService
 
         return $this->readConsistent(function () use ($period, $salesId, $asOf): array {
             $salesAgg = DB::table('sales')
+                ->when($this->currentStoreId() !== null, fn ($q) => $q->where('sales.store_id', $this->currentStoreId()))
                 ->where('finalized_at', '>=', $period['start_utc'])
                 ->where('finalized_at', '<', $period['end_exclusive_utc'])
                 ->when($salesId !== null, fn ($q) => $q->where('sales_owner_id', $salesId))
@@ -65,6 +71,7 @@ class ReportService
                 ->first();
 
             $pcsSoldRow = DB::table('sale_items')
+                ->when($this->currentStoreId() !== null, fn ($q) => $q->where('sale_items.store_id', $this->currentStoreId()))
                 ->join('sales', 'sales.id', '=', 'sale_items.sale_id')
                 ->where('sales.finalized_at', '>=', $period['start_utc'])
                 ->where('sales.finalized_at', '<', $period['end_exclusive_utc'])
@@ -73,6 +80,7 @@ class ReportService
                 ->first();
 
             $returnsAgg = DB::table('sales_returns')
+                ->when($this->currentStoreId() !== null, fn ($q) => $q->where('sales_returns.store_id', $this->currentStoreId()))
                 ->where('posted_at', '>=', $period['start_utc'])
                 ->where('posted_at', '<', $period['end_exclusive_utc'])
                 ->when($salesId !== null, fn ($q) => $q->where('sales_owner_id', $salesId))
@@ -83,6 +91,7 @@ class ReportService
                 ->first();
 
             $refundsAgg = DB::table('sales_return_refunds')
+                ->when($this->currentStoreId() !== null, fn ($q) => $q->where('sales_return_refunds.store_id', $this->currentStoreId()))
                 ->join('sales_returns', 'sales_returns.id', '=', 'sales_return_refunds.sales_return_id')
                 ->where('sales_return_refunds.settled_at', '>=', $period['start_utc'])
                 ->where('sales_return_refunds.settled_at', '<', $period['end_exclusive_utc'])
@@ -93,6 +102,7 @@ class ReportService
                 ->first();
 
             $pendingRefundsAgg = DB::table('sales_returns')
+                ->when($this->currentStoreId() !== null, fn ($q) => $q->where('sales_returns.store_id', $this->currentStoreId()))
                 ->where('refund_status', SalesReturn::REFUND_PENDING)
                 ->when($salesId !== null, fn ($q) => $q->where('sales_owner_id', $salesId))
                 ->selectRaw('COUNT(*) as pending_count')
@@ -152,6 +162,7 @@ class ReportService
             $refundExpr = $this->bucketSqlExpression('sales_return_refunds.settled_at', $grouping, $period['offset']);
 
             $salesRows = DB::table('sales')
+                ->when($this->currentStoreId() !== null, fn ($q) => $q->where('sales.store_id', $this->currentStoreId()))
                 ->where('finalized_at', '>=', $period['start_utc'])
                 ->where('finalized_at', '<', $period['end_exclusive_utc'])
                 ->when($salesId !== null, fn ($q) => $q->where('sales_owner_id', $salesId))
@@ -167,6 +178,7 @@ class ReportService
                 ->keyBy('period_key');
 
             $pcsSoldRows = DB::table('sale_items')
+                ->when($this->currentStoreId() !== null, fn ($q) => $q->where('sale_items.store_id', $this->currentStoreId()))
                 ->join('sales', 'sales.id', '=', 'sale_items.sale_id')
                 ->where('sales.finalized_at', '>=', $period['start_utc'])
                 ->where('sales.finalized_at', '<', $period['end_exclusive_utc'])
@@ -178,6 +190,7 @@ class ReportService
                 ->keyBy('period_key');
 
             $returnRows = DB::table('sales_returns')
+                ->when($this->currentStoreId() !== null, fn ($q) => $q->where('sales_returns.store_id', $this->currentStoreId()))
                 ->where('posted_at', '>=', $period['start_utc'])
                 ->where('posted_at', '<', $period['end_exclusive_utc'])
                 ->when($salesId !== null, fn ($q) => $q->where('sales_owner_id', $salesId))
@@ -191,6 +204,7 @@ class ReportService
                 ->keyBy('period_key');
 
             $refundRows = DB::table('sales_return_refunds')
+                ->when($this->currentStoreId() !== null, fn ($q) => $q->where('sales_return_refunds.store_id', $this->currentStoreId()))
                 ->join('sales_returns', 'sales_returns.id', '=', 'sales_return_refunds.sales_return_id')
                 ->where('sales_return_refunds.settled_at', '>=', $period['start_utc'])
                 ->where('sales_return_refunds.settled_at', '<', $period['end_exclusive_utc'])
@@ -259,6 +273,7 @@ class ReportService
 
         return $this->readConsistent(function () use ($period, $salesId): array {
             $salesRows = DB::table('sales')
+                ->when($this->currentStoreId() !== null, fn ($q) => $q->where('sales.store_id', $this->currentStoreId()))
                 ->where('finalized_at', '>=', $period['start_utc'])
                 ->where('finalized_at', '<', $period['end_exclusive_utc'])
                 ->when($salesId !== null, fn ($q) => $q->where('sales_owner_id', $salesId))
@@ -275,6 +290,7 @@ class ReportService
                 ->keyBy('sales_owner_id');
 
             $pcsSoldRows = DB::table('sale_items')
+                ->when($this->currentStoreId() !== null, fn ($q) => $q->where('sale_items.store_id', $this->currentStoreId()))
                 ->join('sales', 'sales.id', '=', 'sale_items.sale_id')
                 ->where('sales.finalized_at', '>=', $period['start_utc'])
                 ->where('sales.finalized_at', '<', $period['end_exclusive_utc'])
@@ -286,6 +302,7 @@ class ReportService
                 ->keyBy('sales_owner_id');
 
             $returnRows = DB::table('sales_returns')
+                ->when($this->currentStoreId() !== null, fn ($q) => $q->where('sales_returns.store_id', $this->currentStoreId()))
                 ->where('posted_at', '>=', $period['start_utc'])
                 ->where('posted_at', '<', $period['end_exclusive_utc'])
                 ->when($salesId !== null, fn ($q) => $q->where('sales_owner_id', $salesId))
@@ -300,6 +317,7 @@ class ReportService
                 ->keyBy('sales_owner_id');
 
             $refundRows = DB::table('sales_return_refunds')
+                ->when($this->currentStoreId() !== null, fn ($q) => $q->where('sales_return_refunds.store_id', $this->currentStoreId()))
                 ->join('sales_returns', 'sales_returns.id', '=', 'sales_return_refunds.sales_return_id')
                 ->where('sales_return_refunds.settled_at', '>=', $period['start_utc'])
                 ->where('sales_return_refunds.settled_at', '<', $period['end_exclusive_utc'])
@@ -321,6 +339,7 @@ class ReportService
                 ->values();
 
             $users = User::query()
+                ->when($this->currentStoreId() !== null, fn ($q) => $q->where('store_id', $this->currentStoreId()))
                 ->whereIn('id', $ownerIds->all())
                 ->get()
                 ->keyBy('id');
@@ -389,6 +408,7 @@ class ReportService
 
         return $this->readConsistent(function () use ($period, $salesId, $perPage, $page, $sortBy, $sortDir): array {
             $saleItemRows = DB::table('sale_items')
+                ->when($this->currentStoreId() !== null, fn ($q) => $q->where('sale_items.store_id', $this->currentStoreId()))
                 ->join('sales', 'sales.id', '=', 'sale_items.sale_id')
                 ->where('sales.finalized_at', '>=', $period['start_utc'])
                 ->where('sales.finalized_at', '<', $period['end_exclusive_utc'])
@@ -405,6 +425,7 @@ class ReportService
                 ->keyBy('product_id');
 
             $returnItemRows = DB::table('sales_return_items')
+                ->when($this->currentStoreId() !== null, fn ($q) => $q->where('sales_return_items.store_id', $this->currentStoreId()))
                 ->join('sales_returns', 'sales_returns.id', '=', 'sales_return_items.sales_return_id')
                 ->where('sales_returns.posted_at', '>=', $period['start_utc'])
                 ->where('sales_returns.posted_at', '<', $period['end_exclusive_utc'])

@@ -2,16 +2,23 @@
 
 namespace App\Models;
 
+use App\Models\Concerns\BelongsToStore;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 
 class StockOperation extends Model
 {
+    use BelongsToStore;
+
     public const TYPE_MARK_UNSELLABLE = 'mark_unsellable';
+
     public const TYPE_RECEIVE_UNSELLABLE = 'receive_unsellable';
+
     public const TYPE_RESTORE_SELLABLE = 'restore_sellable';
+
     public const TYPE_WRITE_OFF_UNSELLABLE = 'write_off_unsellable';
+
     public const TYPE_STOCK_ADJUSTMENT = 'stock_adjustment';
 
     public const ALL_TYPES = [
@@ -25,6 +32,7 @@ class StockOperation extends Model
     public const UPDATED_AT = null;
 
     protected $fillable = [
+        'store_id',
         'operation_number',
         'operation_type',
         'product_id',

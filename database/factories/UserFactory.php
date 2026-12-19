@@ -2,6 +2,7 @@
 
 namespace Database\Factories;
 
+use App\Models\Store;
 use App\Models\User;
 use Illuminate\Database\Eloquent\Factories\Factory;
 use Illuminate\Support\Facades\Hash;
@@ -25,6 +26,8 @@ class UserFactory extends Factory
     public function definition(): array
     {
         return [
+            'store_id' => Store::query()->orderBy('id')->value('id')
+                ?? Store::query()->create(['name' => 'Kelvin Toys', 'is_active' => true])->id,
             'name' => fake()->name(),
             'username' => fake()->unique()->userName(),
             'password' => static::$password ??= Hash::make('password'),
@@ -46,6 +49,13 @@ class UserFactory extends Factory
     {
         return $this->state(fn (array $attributes) => [
             'role' => User::ROLE_SALES,
+        ]);
+    }
+
+    public function inStore(Store $store): static
+    {
+        return $this->state(fn (array $attributes) => [
+            'store_id' => $store->id,
         ]);
     }
 
