@@ -13,6 +13,42 @@ use Illuminate\Validation\Rule;
 
 class SalesController extends Controller
 {
+    /**
+     * Tabel/kolom yang menandai akun sales sudah punya riwayat penting.
+     *
+     * Daftar ini mencakup seluruh foreign key ke `users` yang bersifat
+     * restrict (menghapus user akan ditolak database) ditambah kolom
+     * referensi user tanpa foreign key (`sales_returns.sales_owner_id`)
+     * dan audit log tempat sales menjadi aktor (foreign key-nya
+     * nullOnDelete, tetapi atribusi tindakannya tidak boleh hilang).
+     *
+     * Sengaja TIDAK dihitung sebagai riwayat:
+     * - `audit_logs.target_id` (mis. audit `sales.created`): foreign key
+     *   nullOnDelete dan snapshot nama/username tersimpan di `changes`,
+     *   kalau ini dihitung akun yang dibuat lewat API tidak akan pernah
+     *   bisa dihapus permanen.
+     * - `personal_access_tokens` dan `sessions`: hanya sesi login,
+     *   dicabut/dihapus pada kedua jalur penghapusan.
+     *
+     * @var array<string, list<string>>
+     */
+    private const HISTORY_REFERENCES = [
+        'orders' => ['owner_id', 'confirmed_by', 'last_revised_by', 'cancelled_by', 'finalized_by'],
+        'sales' => ['sales_owner_id', 'finalized_by'],
+        'sale_payments' => ['recorded_by'],
+        'sales_returns' => ['sales_owner_id', 'created_by'],
+        'sales_return_refunds' => ['recorded_by'],
+        'sales_return_inspections' => ['inspected_by'],
+        'stock_reservations' => ['owner_id', 'released_by'],
+        'stock_holds' => ['owner_id'],
+        'stock_receipts' => ['created_by'],
+        'stock_movements' => ['actor_id'],
+        'stock_operations' => ['actor_id'],
+        'product_cost_histories' => ['actor_id'],
+        'idempotency_keys' => ['actor_id'],
+        'audit_logs' => ['actor_id'],
+    ];
+
     public function index(Request $request): JsonResponse
     {
         $validated = $request->validate([
@@ -230,5 +266,130 @@ class SalesController extends Controller
         return ApiResponse::success([
             'message' => 'Password akun sales berhasil direset dan seluruh sesi aktif telah dicabut.',
         ]);
+    }
+
+    /**
+     * Hapus akun sales milik toko administrator yang sedang login.
+     *
+     * Sales toko lain, administrator, dan diri sendiri tidak ditemukan
+     * oleh query ini (404), sama seperti endpoint sales lainnya.
+     *
+     * Dua jalur berdasarkan riwayat (lihat HISTORY_REFERENCES):
+     * - Tanpa riwayat: akun dihapus permanen beserta token/sesinya.
+     * - Berriwayat: akun tidak dihapus agar histori transaksi/pesanan/
+     *   audit tetap utuh; akun dinonaktifkan, `auth_version` dinaikkan,
+     *   dan seluruh token/sesi dicabut sehingga keluar dari daftar aktif.
+     *
+     * Kedua jalur tercatat di audit log dengan snapshot nama/username.
+     */
+    public function destroy(Request $request, int $id): JsonResponse
+    {
+        /** @var User $actor */
+        $actor = $request->user();
+
+        $result = DB::transaction(function () use ($id, $actor, $request): array {
+            $user = User::query()
+                ->where('store_id', $actor->store_id)
+                ->where('role', User::ROLE_SALES)
+                ->lockForUpdate()
+                ->findOrFail($id);
+
+            $snapshot = [
+                'id' => (int) $user->id,
+                'name' => $user->name,
+                'username' => $user->username,
+                'role' => $user->role,
+                'is_active' => (bool) $user->is_active,
+                'store_id' => $user->store_id !== null ? (int) $user->store_id : null,
+            ];
+
+            $hasHistory = $this->hasHistory((int) $user->id);
+
+            // Cabut seluruh sesi pada kedua jalur.
+            $user->tokens()->delete();
+            DB::table('sessions')->where('user_id', $user->id)->delete();
+
+            if ($hasHistory) {
+                $user->is_active = false;
+                $user->auth_version = ((int) $user->auth_version) + 1;
+                $user->save();
+
+                AuditLog::query()->create([
+                    'store_id' => $actor->store_id,
+                    'actor_id' => $actor->id,
+                    'target_id' => $user->id,
+                    'target_type' => 'user',
+                    'entity_id' => $user->id,
+                    'action' => 'sales.deactivated_on_delete',
+                    'changes' => [
+                        'before' => $snapshot,
+                        'after' => ['is_active' => false],
+                        'has_history' => true,
+                        'sessions_revoked' => true,
+                    ],
+                    'ip_address' => $request->ip(),
+                    'user_agent' => $request->userAgent(),
+                ]);
+
+                return [
+                    'result' => 'deactivated',
+                    'deleted' => false,
+                    'deactivated' => true,
+                    'has_history' => true,
+                    'message' => "Akun sales \"{$snapshot['name']}\" ({$snapshot['username']}) tidak dihapus permanen karena sudah memiliki riwayat transaksi/pesanan. Akun telah dinonaktifkan dan seluruh sesi aktifnya dicabut agar riwayat tetap utuh.",
+                    'user' => $user->toApiArray(),
+                ];
+            }
+
+            $user->delete();
+
+            // target_id dikosongkan karena user sudah tidak ada (foreign
+            // key); identitasnya tetap terlacak lewat entity_id + snapshot.
+            AuditLog::query()->create([
+                'store_id' => $actor->store_id,
+                'actor_id' => $actor->id,
+                'target_id' => null,
+                'target_type' => 'user',
+                'entity_id' => $snapshot['id'],
+                'action' => 'sales.deleted',
+                'changes' => [
+                    'before' => $snapshot,
+                    'has_history' => false,
+                    'sessions_revoked' => true,
+                ],
+                'ip_address' => $request->ip(),
+                'user_agent' => $request->userAgent(),
+            ]);
+
+            return [
+                'result' => 'deleted',
+                'deleted' => true,
+                'deactivated' => false,
+                'has_history' => false,
+                'message' => "Akun sales \"{$snapshot['name']}\" ({$snapshot['username']}) berhasil dihapus permanen.",
+                'user' => $snapshot,
+            ];
+        });
+
+        return ApiResponse::success($result);
+    }
+
+    private function hasHistory(int $userId): bool
+    {
+        foreach (self::HISTORY_REFERENCES as $table => $columns) {
+            $exists = DB::table($table)
+                ->where(function ($query) use ($columns, $userId): void {
+                    foreach ($columns as $column) {
+                        $query->orWhere($column, $userId);
+                    }
+                })
+                ->exists();
+
+            if ($exists) {
+                return true;
+            }
+        }
+
+        return false;
     }
 }

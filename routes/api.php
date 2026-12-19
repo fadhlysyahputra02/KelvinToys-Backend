@@ -192,5 +192,6 @@ Route::prefix('v1')->group(function (): void {
             Route::patch('/{id}', [SalesController::class, 'update'])->whereNumber('id');
             Route::patch('/{id}/status', [SalesController::class, 'updateStatus'])->whereNumber('id');
             Route::post('/{id}/reset-password', [SalesController::class, 'resetPassword'])->whereNumber('id');
+            Route::delete('/{id}', [SalesController::class, 'destroy'])->whereNumber('id');
         });
 });
