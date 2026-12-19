@@ -39,6 +39,18 @@ class AppServiceProvider extends ServiceProvider
                 ));
         });
 
+        RateLimiter::for('auth-change-password', function (Request $request): Limit {
+            $key = (string) ($request->user()?->id ?? $request->ip());
+
+            return Limit::perMinute(5)
+                ->by($key.'|'.$request->ip())
+                ->response(fn () => ApiResponse::error(
+                    'RATE_LIMITED',
+                    'Terlalu banyak percobaan mengganti kata sandi. Silakan coba lagi nanti.',
+                    429,
+                ));
+        });
+
         RateLimiter::for('admin-sensitive', function (Request $request): Limit {
             $key = (string) ($request->user()?->id ?? $request->ip());
 
