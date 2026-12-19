@@ -21,8 +21,12 @@ class SalesController extends Controller
             'is_active' => ['nullable', 'boolean'],
         ]);
 
+        /** @var User $actor */
+        $actor = $request->user();
+
         $perPage = (int) ($validated['per_page'] ?? 15);
         $query = User::query()
+            ->where('store_id', $actor->store_id)
             ->where('role', User::ROLE_SALES)
             ->orderByDesc('id');
 
@@ -64,7 +68,8 @@ class SalesController extends Controller
         $actor = $request->user();
 
         $sales = DB::transaction(function () use ($validated, $actor, $request): User {
-            $user = new User();
+            $user = new User;
+            $user->store_id = $actor->store_id;
             $user->name = $validated['name'];
             $user->username = $validated['username'];
             $user->password = $validated['password'];
@@ -108,6 +113,7 @@ class SalesController extends Controller
 
         $sales = DB::transaction(function () use ($id, $validated, $actor, $request): User {
             $user = User::query()
+                ->where('store_id', $actor->store_id)
                 ->where('role', User::ROLE_SALES)
                 ->lockForUpdate()
                 ->findOrFail($id);
@@ -148,6 +154,7 @@ class SalesController extends Controller
 
         $sales = DB::transaction(function () use ($id, $newStatus, $actor, $request): User {
             $user = User::query()
+                ->where('store_id', $actor->store_id)
                 ->where('role', User::ROLE_SALES)
                 ->lockForUpdate()
                 ->findOrFail($id);
@@ -197,6 +204,7 @@ class SalesController extends Controller
 
         DB::transaction(function () use ($id, $validated, $actor, $request): void {
             $user = User::query()
+                ->where('store_id', $actor->store_id)
                 ->where('role', User::ROLE_SALES)
                 ->lockForUpdate()
                 ->findOrFail($id);

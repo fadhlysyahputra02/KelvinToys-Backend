@@ -2,15 +2,20 @@
 
 namespace App\Models;
 
+use App\Models\Concerns\BelongsToStore;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
 class OrderItem extends Model
 {
+    use BelongsToStore;
+
     public const UNIT_PCS = 'pcs';
+
     public const UNIT_BOX = 'box';
 
     protected $fillable = [
+        'store_id',
         'order_id',
         'product_id',
         'item_code_snapshot',

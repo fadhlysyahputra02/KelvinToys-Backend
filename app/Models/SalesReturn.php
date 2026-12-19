@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Models\Concerns\BelongsToStore;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
@@ -9,17 +10,24 @@ use Illuminate\Database\Eloquent\Relations\HasOne;
 
 class SalesReturn extends Model
 {
+    use BelongsToStore;
+
     public const STATUS_POSTED = 'posted';
 
     public const INSPECTION_PENDING = 'pending';
+
     public const INSPECTION_PARTIAL = 'partial';
+
     public const INSPECTION_COMPLETED = 'completed';
 
     public const REFUND_NOT_REQUIRED = 'not_required';
+
     public const REFUND_PENDING = 'pending';
+
     public const REFUND_SETTLED = 'settled';
 
     protected $fillable = [
+        'store_id',
         'return_number',
         'sale_id',
         'order_id',

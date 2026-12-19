@@ -2,16 +2,22 @@
 
 namespace App\Models;
 
+use App\Models\Concerns\BelongsToStore;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
 class StockReservation extends Model
 {
+    use BelongsToStore;
+
     public const STATUS_ACTIVE = 'active';
+
     public const STATUS_RELEASED = 'released';
+
     public const STATUS_FULFILLED = 'fulfilled';
 
     protected $fillable = [
+        'store_id',
         'order_id',
         'order_item_id',
         'product_id',

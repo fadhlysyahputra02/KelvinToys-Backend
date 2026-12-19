@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Models\Concerns\BelongsToStore;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
@@ -9,11 +10,16 @@ use Illuminate\Database\Eloquent\Relations\HasOne;
 
 class Sale extends Model
 {
+    use BelongsToStore;
+
     public const METHOD_CASH = 'cash';
+
     public const METHOD_TRANSFER = 'transfer';
+
     public const METHOD_MIXED = 'mixed';
 
     protected $fillable = [
+        'store_id',
         'sale_number',
         'order_id',
         'sales_owner_id',

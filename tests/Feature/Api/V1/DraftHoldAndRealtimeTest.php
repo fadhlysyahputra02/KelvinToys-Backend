@@ -376,14 +376,14 @@ class DraftHoldAndRealtimeTest extends TestCase
         $this->defaultHeaders = [];
         $this->postJson('/broadcasting/auth', [
             'socket_id' => '1234.5678',
-            'channel_name' => 'private-inventory.updates',
+            'channel_name' => 'private-store.'.$sales->store_id.'.inventory.updates',
         ])->assertStatus(401);
 
         // Private channel auth succeeds for active sales
         $this->withToken($salesToken)
             ->postJson('/broadcasting/auth', [
                 'socket_id' => '1234.5678',
-                'channel_name' => 'private-inventory.updates',
+                'channel_name' => 'private-store.'.$sales->store_id.'.inventory.updates',
             ])
             ->assertOk();
 

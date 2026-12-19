@@ -44,7 +44,7 @@ class ProductController extends Controller
         }
 
         $validated = $request->validate([
-            'item_code' => ['required', 'string', 'min:1', 'max:64', Rule::unique('products', 'item_code')],
+            'item_code' => ['required', 'string', 'min:1', 'max:64', Rule::unique('products', 'item_code')->where('store_id', $request->user()->store_id)],
             'name' => ['required', 'string', 'min:1', 'max:255'],
             'pieces_per_box' => ['required', 'integer', 'min:1', 'max:1000000'],
             'selling_price_piece' => ['required', 'numeric', 'min:0', 'max:999999999999.99', 'regex:/^\d+(\.\d{1,2})?$/'],
@@ -129,7 +129,7 @@ class ProductController extends Controller
 
         $validated = $request->validate([
             'version' => ['required', 'integer', 'min:1'],
-            'item_code' => ['sometimes', 'required', 'string', 'min:1', 'max:64', Rule::unique('products', 'item_code')->ignore($id)],
+            'item_code' => ['sometimes', 'required', 'string', 'min:1', 'max:64', Rule::unique('products', 'item_code')->where('store_id', $request->user()->store_id)->ignore($id)],
             'name' => ['sometimes', 'required', 'string', 'min:1', 'max:255'],
             'pieces_per_box' => ['sometimes', 'required', 'integer', 'min:1', 'max:1000000'],
             'selling_price_piece' => ['sometimes', 'required', 'numeric', 'min:0', 'max:999999999999.99', 'regex:/^\d+(\.\d{1,2})?$/'],

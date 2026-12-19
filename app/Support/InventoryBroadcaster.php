@@ -3,6 +3,7 @@
 namespace App\Support;
 
 use App\Events\InventoryAvailabilityChanged;
+use App\Models\Product;
 use Illuminate\Support\Facades\DB;
 use Throwable;
 
@@ -15,10 +16,16 @@ class InventoryBroadcaster
     public static function dispatchAfterCommit(int $productId, int $inventoryRevision, string $reason): void
     {
         $serverTime = now()->toIso8601String();
+        $storeId = (int) (Product::withoutGlobalScopes()->whereKey($productId)->value('store_id') ?? 0);
 
-        DB::afterCommit(static function () use ($productId, $inventoryRevision, $reason, $serverTime): void {
+        if ($storeId <= 0) {
+            return;
+        }
+
+        DB::afterCommit(static function () use ($storeId, $productId, $inventoryRevision, $reason, $serverTime): void {
             try {
                 event(new InventoryAvailabilityChanged(
+                    storeId: $storeId,
                     productId: $productId,
                     inventoryRevision: $inventoryRevision,
                     reason: $reason,

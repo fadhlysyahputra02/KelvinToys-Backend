@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Models\Concerns\BelongsToStore;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
@@ -9,15 +10,22 @@ use Illuminate\Database\Eloquent\Relations\HasOne;
 
 class Order extends Model
 {
+    use BelongsToStore;
+
     public const STATUS_DRAFT = 'draft';
+
     public const STATUS_CONFIRMED = 'confirmed';
+
     public const STATUS_CANCELLED = 'cancelled';
+
     public const STATUS_FINALIZED = 'finalized';
 
     public const CUSTOMER_TYPE_MASTER = 'master';
+
     public const CUSTOMER_TYPE_MANUAL = 'manual';
 
     protected $fillable = [
+        'store_id',
         'order_number',
         'status',
         'owner_id',

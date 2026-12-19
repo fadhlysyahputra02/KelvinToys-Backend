@@ -15,6 +15,7 @@ use Illuminate\Validation\Rule;
 class InvoiceController extends Controller
 {
     public const EVENT_PRINT_REQUESTED = 'print_requested';
+
     public const EVENT_DOWNLOAD_REQUESTED = 'download_requested';
 
     public function showBySale(Request $request, int $id): JsonResponse
@@ -153,7 +154,7 @@ class InvoiceController extends Controller
 
         return [
             'store' => [
-                'name' => (string) config('invoice.store.name', 'Kelvin Toys'),
+                'name' => (string) ($sale->store?->name ?? config('invoice.store.name', 'Kelvin Toys')),
                 'address' => config('invoice.store.address'),
                 'phone' => config('invoice.store.phone'),
             ],

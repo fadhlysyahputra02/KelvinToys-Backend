@@ -2,14 +2,18 @@
 
 namespace App\Models;
 
+use App\Models\Concerns\BelongsToStore;
 use Illuminate\Database\Eloquent\Model;
 
 class Customer extends Model
 {
+    use BelongsToStore;
+
     /**
      * @var list<string>
      */
     protected $fillable = [
+        'store_id',
         'name',
         'normalized_name',
         'is_active',

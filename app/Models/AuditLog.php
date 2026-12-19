@@ -2,17 +2,21 @@
 
 namespace App\Models;
 
+use App\Models\Concerns\BelongsToStore;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
 class AuditLog extends Model
 {
+    use BelongsToStore;
+
     public const UPDATED_AT = null;
 
     /**
      * @var list<string>
      */
     protected $fillable = [
+        'store_id',
         'actor_id',
         'target_id',
         'target_type',
