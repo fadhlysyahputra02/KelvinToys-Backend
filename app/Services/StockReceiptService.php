@@ -13,6 +13,7 @@ use App\Support\BelowCostEvaluator;
 use App\Support\InventoryBroadcaster;
 use App\Support\ProductNameMatcher;
 use Illuminate\Database\QueryException;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 
@@ -265,18 +266,19 @@ class StockReceiptService
      * inside an existing database transaction where target products are already locked.
      *
      * @param  array<int, array<string, mixed>>  $normalizedItems
-     * @param  \Illuminate\Support\Collection<int, Product>  $products
+     * @param  Collection<int, Product>  $products
      */
     public function createReceiptForLockedProducts(
         string $type,
         string $idempotencyKey,
         string $payloadHash,
         array $normalizedItems,
-        \Illuminate\Support\Collection $products,
+        Collection $products,
         ?string $notes,
         User $actor,
         ?string $ipAddress = null,
         ?string $userAgent = null,
+        bool $broadcastPerProduct = true,
     ): StockReceipt {
         $now = now();
         $receipt = StockReceipt::query()->create([
@@ -342,11 +344,17 @@ class StockReceiptService
 
             $product->save();
 
-            InventoryBroadcaster::dispatchAfterCommit(
-                $product->id,
-                (int) $product->inventory_revision,
-                'stock_receipt',
-            );
+            // Import massal mematikan broadcast per barang agar tidak
+            // mengirim ribuan event realtime dalam satu request; pemanggil
+            // mengirim satu event ringkasan setelah import selesai.
+            if ($broadcastPerProduct) {
+                InventoryBroadcaster::dispatchAfterCommit(
+                    $product->id,
+                    (int) $product->inventory_revision,
+                    'stock_receipt',
+                    $actor->store_id !== null ? (int) $actor->store_id : null,
+                );
+            }
 
             StockMovement::query()->create([
                 'product_id' => $product->id,

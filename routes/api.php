@@ -9,6 +9,7 @@ use App\Http\Controllers\Api\V1\Admin\OrderController as AdminOrderController;
 use App\Http\Controllers\Api\V1\Admin\OrderFinalizeController;
 use App\Http\Controllers\Api\V1\Admin\ProductController as AdminProductController;
 use App\Http\Controllers\Api\V1\Admin\ProductCostController;
+use App\Http\Controllers\Api\V1\Admin\ProductImportController;
 use App\Http\Controllers\Api\V1\Admin\SalesController;
 use App\Http\Controllers\Api\V1\Admin\StockOperationController;
 use App\Http\Controllers\Api\V1\Admin\UnifiedProductController;
@@ -58,6 +59,9 @@ Route::prefix('v1')->group(function (): void {
         ->middleware(['auth:sanctum', 'auth.session_valid', 'role:'.User::ROLE_ADMINISTRATOR, 'throttle:admin-sensitive'])
         ->group(function (): void {
             Route::get('/similar-candidates', [AdminProductController::class, 'similarCandidates']);
+            Route::get('/import/template', [ProductImportController::class, 'template']);
+            Route::post('/import/preview', [ProductImportController::class, 'preview']);
+            Route::post('/import', [ProductImportController::class, 'store']);
             Route::post('/unified', [UnifiedProductController::class, 'store']);
             Route::post('/', [AdminProductController::class, 'store']);
             Route::patch('/{id}', [AdminProductController::class, 'update'])->whereNumber('id');
