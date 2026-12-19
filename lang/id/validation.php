@@ -4,6 +4,9 @@ return [
     'accepted' => ':attribute harus disetujui.',
     'array' => ':attribute harus berupa daftar.',
     'boolean' => ':attribute harus berupa ya atau tidak.',
+    'confirmed' => 'Konfirmasi :attribute tidak cocok.',
+    'current_password' => ':attribute tidak cocok.',
+    'different' => ':attribute harus berbeda dari :other.',
     'date' => ':attribute bukan format tanggal yang valid.',
     'date_format' => ':attribute harus berformat :format.',
     'digits' => ':attribute harus terdiri dari :digits digit.',
@@ -30,6 +33,8 @@ return [
     'attributes' => [
         'username' => 'Username',
         'password' => 'Kata sandi',
+        'current_password' => 'Kata sandi saat ini',
+        'password_confirmation' => 'Konfirmasi kata sandi',
         'name' => 'Nama',
         'item_code' => 'Kode barang',
         'pieces_per_box' => 'Isi per dus',
