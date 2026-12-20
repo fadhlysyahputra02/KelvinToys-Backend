@@ -221,7 +221,8 @@ class RecoveryTest extends TestCase
             ->assertStatus(409)
             ->assertJsonPath('error.code', 'VERSION_CONFLICT');
 
-        // Sales session replaced cannot call recovery endpoint
+        // Login sales kedua ditolak; setelah logout perangkat
+        // pertama, token lama tidak bisa memanggil recovery.
         $this->app['auth']->forgetGuards();
         $this->defaultHeaders = [];
         $login1 = $this->postJson('/api/v1/auth/mobile/login', [
@@ -230,6 +231,19 @@ class RecoveryTest extends TestCase
             'device_name' => 'HP1',
         ])->assertOk();
         $oldToken = (string) $login1->json('data.token');
+
+        $this->app['auth']->forgetGuards();
+        $this->defaultHeaders = [];
+        $this->postJson('/api/v1/auth/mobile/login', [
+            'username' => $sales->username,
+            'password' => 'password',
+            'device_name' => 'HP2',
+        ])->assertStatus(409)
+            ->assertJsonPath('error.code', 'SALES_ALREADY_LOGGED_IN');
+
+        $this->app['auth']->forgetGuards();
+        $this->defaultHeaders = [];
+        $this->withToken($oldToken)->postJson('/api/v1/auth/logout')->assertOk();
 
         $this->app['auth']->forgetGuards();
         $this->defaultHeaders = [];

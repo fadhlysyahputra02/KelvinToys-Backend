@@ -258,7 +258,7 @@ class CustomerTest extends TestCase
         $this->assertSame('Alpha Toys Updated', $c1->fresh()->name);
     }
 
-    public function test_customer_endpoints_reject_invalid_and_replaced_sessions(): void
+    public function test_customer_endpoints_reject_invalid_sessions_and_second_sales_login(): void
     {
         $this->getJson('/api/v1/customers')->assertStatus(401);
 
@@ -273,11 +273,23 @@ class CustomerTest extends TestCase
         ])->assertOk();
         $token1 = (string) $login1->json('data.token');
 
+        // Login kedua ditolak selama perangkat pertama belum logout;
+        // sesi pertama tetap bisa dipakai.
         $this->app['auth']->forgetGuards();
         $this->postJson('/api/v1/auth/mobile/login', [
             'username' => 'sales_cust_session',
             'password' => 'SecretPass123!',
-        ])->assertOk();
+        ])->assertStatus(409)
+            ->assertJsonPath('error.code', 'SALES_ALREADY_LOGGED_IN');
+
+        $this->app['auth']->forgetGuards();
+        $this->withToken($token1)
+            ->getJson('/api/v1/customers')
+            ->assertOk();
+
+        // Setelah logout, token lama ditolak dan login baru bisa.
+        $this->app['auth']->forgetGuards();
+        $this->withToken($token1)->postJson('/api/v1/auth/logout')->assertOk();
 
         $this->app['auth']->forgetGuards();
         $this->withToken($token1)
