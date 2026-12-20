@@ -18,6 +18,7 @@ use App\Http\Controllers\Api\V1\CustomerController;
 use App\Http\Controllers\Api\V1\DraftHoldController;
 use App\Http\Controllers\Api\V1\HealthController;
 use App\Http\Controllers\Api\V1\InventoryController;
+use App\Http\Controllers\Api\V1\NotificationController;
 use App\Http\Controllers\Api\V1\OrderController;
 use App\Http\Controllers\Api\V1\ProductBookingController;
 use App\Http\Controllers\Api\V1\ProductController;
@@ -197,5 +198,14 @@ Route::prefix('v1')->group(function (): void {
             Route::patch('/{id}/status', [SalesController::class, 'updateStatus'])->whereNumber('id');
             Route::post('/{id}/reset-password', [SalesController::class, 'resetPassword'])->whereNumber('id');
             Route::delete('/{id}', [SalesController::class, 'destroy'])->whereNumber('id');
+        });
+
+    Route::prefix('notifications')
+        ->middleware(['auth:sanctum', 'auth.session_valid'])
+        ->group(function (): void {
+            Route::get('/', [NotificationController::class, 'index']);
+            Route::get('/unread-count', [NotificationController::class, 'unreadCount']);
+            Route::post('/read-all', [NotificationController::class, 'readAll']);
+            Route::post('/{id}/read', [NotificationController::class, 'read'])->whereNumber('id');
         });
 });

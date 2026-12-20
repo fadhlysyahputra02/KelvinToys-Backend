@@ -13,7 +13,6 @@ use App\Models\SalePayment;
 use App\Models\StockMovement;
 use App\Models\StockReservation;
 use App\Models\User;
-use App\Support\BelowCostEvaluator;
 use App\Support\InventoryBroadcaster;
 use App\Support\ProductNameMatcher;
 use Brick\Math\BigDecimal;
@@ -25,6 +24,10 @@ use Illuminate\Support\Str;
 
 class FinalizationService
 {
+    public function __construct(
+        private readonly AppNotificationService $notifications,
+    ) {}
+
     /**
      * Read-only admin preview for finalizing a confirmed order. Does not modify stock or DB.
      *
@@ -318,11 +321,14 @@ class FinalizationService
                     'recorded_by' => $actor->id,
                 ]);
 
+                $stockTransitions = [];
+
                 foreach ($order->items as $item) {
                     /** @var Product $product */
                     $product = $products->get($item->product_id);
                     $sellableBefore = (int) $product->sellable_stock;
                     $sellableAfter = $sellableBefore - (int) $item->total_pieces;
+                    $stockTransitions[] = [$product, $sellableBefore, $sellableAfter];
 
                     $product->sellable_stock = $sellableAfter;
                     $product->reserved_stock = ((int) $product->reserved_stock) - (int) $item->total_pieces;
@@ -391,6 +397,7 @@ class FinalizationService
                 ]);
 
                 $sale->load(['salesOwner', 'finalizer', 'items']);
+                $this->notifyFinalized($order, $sale, $actor, $stockTransitions);
 
                 return [
                     'sale' => $sale,
@@ -419,6 +426,65 @@ class FinalizationService
             }
 
             throw $e;
+        }
+    }
+
+    /**
+     * Notifikasi setelah finalisasi:
+     * - sales pemilik: pesanannya sudah menjadi penjualan final;
+     * - admin (termasuk pelaku, karena ini peringatan stok toko):
+     *   stok sellable yang baru saja melewati ambang menipis/habis.
+     *   Hanya transisi yang dinotifikasi agar tidak spam setiap
+     *   penjualan saat stok memang sudah rendah.
+     *
+     * @param  list<array{0: Product, 1: int, 2: int}>  $stockTransitions
+     */
+    private function notifyFinalized(Order $order, Sale $sale, User $actor, array $stockTransitions): void
+    {
+        $ownerPrefix = $order->owner?->isAdministrator() ? '/admin' : '/sales';
+
+        $this->notifications->notifySalesOwner(
+            salesOwnerId: (int) $order->owner_id,
+            exceptUserId: (int) $actor->id,
+            type: 'order.finalized',
+            title: 'Pesanan Anda sudah difinalisasi',
+            body: "Pesanan {$order->order_number} untuk {$order->customer_name_snapshot} sudah difinalisasi "
+                ."oleh {$actor->name} menjadi penjualan {$sale->sale_number} senilai "
+                .AppNotificationService::rupiah((string) $sale->net_total).'.',
+            targetType: 'order',
+            targetId: (int) $order->id,
+            targetPath: "{$ownerPrefix}/pesanan/{$order->id}",
+            dedupeKey: "order:{$order->id}:finalized",
+            storeId: (int) $order->store_id,
+        );
+
+        foreach ($stockTransitions as [$product, $before, $after]) {
+            $threshold = AppNotificationService::LOW_STOCK_THRESHOLD;
+
+            if ($before > 0 && $after <= 0) {
+                $type = 'stock.empty';
+                $title = 'Stok barang habis';
+                $body = "Stok {$product->name} ({$product->item_code}) habis setelah penjualan {$sale->sale_number}.";
+            } elseif ($before > $threshold && $after <= $threshold) {
+                $type = 'stock.low';
+                $title = 'Stok barang menipis';
+                $body = "Stok {$product->name} ({$product->item_code}) tersisa {$after} pcs "
+                    ."setelah penjualan {$sale->sale_number}.";
+            } else {
+                continue;
+            }
+
+            $this->notifications->notifyAdmins(
+                storeId: (int) $order->store_id,
+                exceptUserId: null,
+                type: $type,
+                title: $title,
+                body: $body,
+                targetType: 'product',
+                targetId: (int) $product->id,
+                targetPath: "/admin/barang/{$product->id}",
+                dedupeKey: "stock:{$product->id}:{$type}:sale:{$sale->id}",
+            );
         }
     }
 

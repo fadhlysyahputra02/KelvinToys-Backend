@@ -21,6 +21,10 @@ use Illuminate\Support\Str;
 
 class ReturnService
 {
+    public function __construct(
+        private readonly AppNotificationService $notifications,
+    ) {}
+
     /**
      * Build returnable summary and line breakdown for a finalized sale (read-only).
      *
@@ -299,6 +303,7 @@ class ReturnService
                 ]);
 
                 $salesReturn->load(['sale', 'salesOwner', 'creator', 'items', 'refund', 'inspections.items', 'inspections.inspector']);
+                $this->notifyReturnCreated($salesReturn, $actor);
 
                 return [
                     'sales_return' => $salesReturn,
@@ -468,6 +473,7 @@ class ReturnService
                 ]);
 
                 $salesReturn->load(['sale', 'salesOwner', 'creator', 'items', 'refund.recorder', 'inspections.items', 'inspections.inspector']);
+                $this->notifyReturnRefunded($salesReturn, $actor);
 
                 return [
                     'sales_return' => $salesReturn,
@@ -782,6 +788,7 @@ class ReturnService
                 ]);
 
                 $salesReturn->load(['sale', 'salesOwner', 'creator', 'items', 'refund.recorder', 'inspections.items', 'inspections.inspector']);
+                $this->notifyReturnInspected($salesReturn, $actor, $totalInspectedDelta);
 
                 return [
                     'sales_return' => $salesReturn,
@@ -804,6 +811,92 @@ class ReturnService
 
             throw $e;
         }
+    }
+
+    /**
+     * Retur baru diposting (rute admin): admin lain diberi tahu ada
+     * pemeriksaan (dan pengembalian uang bila refund masih pending)
+     * yang menunggu, sales pemilik penjualan diberi tahu returnya
+     * tercatat. Satu notifikasi gabungan per penerima.
+     */
+    private function notifyReturnCreated(SalesReturn $salesReturn, User $actor): void
+    {
+        $refundNote = $salesReturn->refund_status === SalesReturn::REFUND_PENDING
+            ? ' Pengembalian uang sebesar '.AppNotificationService::rupiah((string) $salesReturn->refund_due).' juga menunggu dicatat.'
+            : '';
+        $summary = "Retur {$salesReturn->return_number} dari {$salesReturn->customer_name_snapshot} "
+            ."({$salesReturn->total_returned_pieces} pcs) diposting oleh {$actor->name}.";
+
+        $this->notifications->notifyAdmins(
+            storeId: (int) $salesReturn->store_id,
+            exceptUserId: (int) $actor->id,
+            type: 'return.created',
+            title: 'Retur baru menunggu pemeriksaan',
+            body: $summary.' Barang menunggu pemeriksaan.'.$refundNote,
+            targetType: 'sales_return',
+            targetId: (int) $salesReturn->id,
+            targetPath: "/admin/retur/{$salesReturn->id}",
+            dedupeKey: "return:{$salesReturn->id}:created",
+        );
+
+        $this->notifications->notifySalesOwner(
+            salesOwnerId: (int) $salesReturn->sales_owner_id,
+            exceptUserId: (int) $actor->id,
+            type: 'return.created',
+            title: 'Retur penjualan Anda tercatat',
+            body: $summary.' Barang menunggu pemeriksaan.'.$refundNote,
+            targetType: 'sales_return',
+            targetId: (int) $salesReturn->id,
+            targetPath: $this->returnPathForOwner($salesReturn),
+            dedupeKey: "return:{$salesReturn->id}:created",
+            storeId: (int) $salesReturn->store_id,
+        );
+    }
+
+    private function notifyReturnRefunded(SalesReturn $salesReturn, User $actor): void
+    {
+        $this->notifications->notifySalesOwner(
+            salesOwnerId: (int) $salesReturn->sales_owner_id,
+            exceptUserId: (int) $actor->id,
+            type: 'return.refunded',
+            title: 'Pengembalian uang retur dicatat',
+            body: "Pengembalian uang retur {$salesReturn->return_number} sebesar "
+                .AppNotificationService::rupiah((string) $salesReturn->refund_due)
+                ." sudah dicatat oleh {$actor->name}.",
+            targetType: 'sales_return',
+            targetId: (int) $salesReturn->id,
+            targetPath: $this->returnPathForOwner($salesReturn),
+            dedupeKey: "return:{$salesReturn->id}:refunded",
+            storeId: (int) $salesReturn->store_id,
+        );
+    }
+
+    private function notifyReturnInspected(SalesReturn $salesReturn, User $actor, int $inspectedDelta): void
+    {
+        $completed = $salesReturn->inspection_status === SalesReturn::INSPECTION_COMPLETED;
+
+        $this->notifications->notifySalesOwner(
+            salesOwnerId: (int) $salesReturn->sales_owner_id,
+            exceptUserId: (int) $actor->id,
+            type: 'return.inspected',
+            title: $completed ? 'Pemeriksaan retur selesai' : 'Pemeriksaan retur tercatat',
+            body: "Pemeriksaan retur {$salesReturn->return_number} oleh {$actor->name}: "
+                ."{$inspectedDelta} pcs diperiksa, total {$salesReturn->total_inspected_pieces} dari "
+                ."{$salesReturn->total_returned_pieces} pcs"
+                .($completed ? ' (selesai).' : ' (masih ada sisa menunggu pemeriksaan).'),
+            targetType: 'sales_return',
+            targetId: (int) $salesReturn->id,
+            targetPath: $this->returnPathForOwner($salesReturn),
+            dedupeKey: "return:{$salesReturn->id}:inspected:v{$salesReturn->version}",
+            storeId: (int) $salesReturn->store_id,
+        );
+    }
+
+    private function returnPathForOwner(SalesReturn $salesReturn): string
+    {
+        $prefix = $salesReturn->salesOwner?->isAdministrator() ? '/admin' : '/sales';
+
+        return "{$prefix}/retur/{$salesReturn->id}";
     }
 
     /**

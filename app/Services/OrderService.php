@@ -13,6 +13,7 @@ use App\Models\StockReservation;
 use App\Models\User;
 use App\Support\BelowCostEvaluator;
 use App\Support\InventoryBroadcaster;
+use App\Support\ProductNameMatcher;
 use Brick\Math\BigDecimal;
 use Brick\Math\RoundingMode;
 use Illuminate\Database\QueryException;
@@ -22,6 +23,10 @@ use Illuminate\Support\Str;
 
 class OrderService
 {
+    public function __construct(
+        private readonly AppNotificationService $notifications,
+    ) {}
+
     /**
      * Create a draft order (does not reserve stock).
      *
@@ -536,6 +541,7 @@ class OrderService
                 ]);
 
                 $order->load(['owner', 'items']);
+                $this->notifyOrderConfirmed($order, $actor);
 
                 return [
                     'order' => $order,
@@ -853,6 +859,7 @@ class OrderService
                 ]);
 
                 $order->load(['owner', 'items']);
+                $this->notifyOrderRevised($order, $actor, $reason);
 
                 return [
                     'order' => $order,
@@ -1006,6 +1013,7 @@ class OrderService
                 ]);
 
                 $order->load(['owner', 'items']);
+                $this->notifyOrderCancelled($order, $actor, $trimmedReason);
 
                 return [
                     'order' => $order,
@@ -1030,6 +1038,135 @@ class OrderService
     }
 
     /**
+     * Konfirmasi pesanan: sales mengonfirmasi pesanan sendiri ->
+     * admin diberi tahu pesanan siap difinalisasi (finalisasi memang
+     * langkah admin berikutnya, bukan konfirmasi admin kedua).
+     * Admin mengonfirmasi pesanan sales -> sales pemilik diberi tahu.
+     */
+    private function notifyOrderConfirmed(Order $order, User $actor): void
+    {
+        $summary = "Pesanan {$order->order_number} untuk {$order->customer_name_snapshot} senilai "
+            .AppNotificationService::rupiah((string) $order->total_amount);
+
+        if ($actor->isSales()) {
+            $this->notifications->notifyAdmins(
+                storeId: (int) $order->store_id,
+                exceptUserId: (int) $actor->id,
+                type: 'order.confirmed_by_sales',
+                title: 'Pesanan terkonfirmasi, siap difinalisasi',
+                body: "{$summary} sudah dikonfirmasi oleh {$actor->name} dan siap difinalisasi.",
+                targetType: 'order',
+                targetId: (int) $order->id,
+                targetPath: "/admin/pesanan/{$order->id}",
+                dedupeKey: "order:{$order->id}:confirmed",
+            );
+
+            return;
+        }
+
+        $this->notifications->notifySalesOwner(
+            salesOwnerId: (int) $order->owner_id,
+            exceptUserId: (int) $actor->id,
+            type: 'order.confirmed_by_admin',
+            title: 'Pesanan Anda dikonfirmasi admin',
+            body: "{$summary} sudah dikonfirmasi oleh {$actor->name} dan menunggu finalisasi.",
+            targetType: 'order',
+            targetId: (int) $order->id,
+            targetPath: $this->orderPathForOwner($order),
+            dedupeKey: "order:{$order->id}:confirmed",
+            storeId: (int) $order->store_id,
+        );
+    }
+
+    /**
+     * Revisi pesanan terkonfirmasi. Rute saat ini hanya untuk admin,
+     * jadi penerima utamanya sales pemilik; jalur sales tetap
+     * ditangani bila suatu saat dibuka.
+     */
+    private function notifyOrderRevised(Order $order, User $actor, string $reason): void
+    {
+        $dedupeKey = "order:{$order->id}:revised:v{$order->version}";
+        $summary = "Pesanan {$order->order_number} untuk {$order->customer_name_snapshot} "
+            ."direvisi oleh {$actor->name}. Alasan: {$reason}";
+
+        if ($actor->isSales()) {
+            $this->notifications->notifyAdmins(
+                storeId: (int) $order->store_id,
+                exceptUserId: (int) $actor->id,
+                type: 'order.revised_by_sales',
+                title: 'Pesanan direvisi sales',
+                body: $summary,
+                targetType: 'order',
+                targetId: (int) $order->id,
+                targetPath: "/admin/pesanan/{$order->id}",
+                dedupeKey: $dedupeKey,
+            );
+
+            return;
+        }
+
+        $this->notifications->notifySalesOwner(
+            salesOwnerId: (int) $order->owner_id,
+            exceptUserId: (int) $actor->id,
+            type: 'order.revised_by_admin',
+            title: 'Pesanan Anda direvisi admin',
+            body: $summary,
+            targetType: 'order',
+            targetId: (int) $order->id,
+            targetPath: $this->orderPathForOwner($order),
+            dedupeKey: $dedupeKey,
+            storeId: (int) $order->store_id,
+        );
+    }
+
+    /**
+     * Pembatalan pesanan. Rute saat ini hanya untuk admin, jadi
+     * penerima utamanya sales pemilik; jalur sales tetap ditangani
+     * bila suatu saat dibuka.
+     */
+    private function notifyOrderCancelled(Order $order, User $actor, string $reason): void
+    {
+        $summary = "Pesanan {$order->order_number} untuk {$order->customer_name_snapshot} "
+            ."dibatalkan oleh {$actor->name}. Alasan: {$reason}";
+
+        if ($actor->isSales()) {
+            $this->notifications->notifyAdmins(
+                storeId: (int) $order->store_id,
+                exceptUserId: (int) $actor->id,
+                type: 'order.cancelled_by_sales',
+                title: 'Pesanan dibatalkan sales',
+                body: $summary,
+                targetType: 'order',
+                targetId: (int) $order->id,
+                targetPath: "/admin/pesanan/{$order->id}",
+                dedupeKey: "order:{$order->id}:cancelled",
+            );
+
+            return;
+        }
+
+        $this->notifications->notifySalesOwner(
+            salesOwnerId: (int) $order->owner_id,
+            exceptUserId: (int) $actor->id,
+            type: 'order.cancelled_by_admin',
+            title: 'Pesanan Anda dibatalkan admin',
+            body: $summary,
+            targetType: 'order',
+            targetId: (int) $order->id,
+            targetPath: $this->orderPathForOwner($order),
+            dedupeKey: "order:{$order->id}:cancelled",
+            storeId: (int) $order->store_id,
+        );
+    }
+
+    private function orderPathForOwner(Order $order): string
+    {
+        $prefix = $order->owner?->isAdministrator() ? '/admin' : '/sales';
+
+        return "{$prefix}/pesanan/{$order->id}";
+    }
+
+    /**
      * @param  array<int, array<string, mixed>>  $items
      * @return list<array<string, mixed>>
      */
@@ -1041,7 +1178,7 @@ class OrderService
             'input_unit' => (string) $item['input_unit'],
             'expected_pieces_per_box' => isset($item['expected_pieces_per_box']) ? (int) $item['expected_pieces_per_box'] : null,
             'expected_unit_price' => isset($item['expected_unit_price']) && $item['expected_unit_price'] !== null
-                ? \App\Support\ProductNameMatcher::formatDecimal($item['expected_unit_price'])
+                ? ProductNameMatcher::formatDecimal($item['expected_unit_price'])
                 : null,
         ], $items);
     }

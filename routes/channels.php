@@ -4,6 +4,13 @@ use App\Models\Product;
 use App\Models\User;
 use Illuminate\Support\Facades\Broadcast;
 
+// Notifikasi pribadi: hanya pemilik channel yang aktif yang boleh
+// berlangganan, apa pun perannya (admin/sales).
+Broadcast::channel('user.{userId}.notifications', function (User $user, int $userId): bool {
+    return (bool) $user->is_active
+        && (int) $user->id === $userId;
+});
+
 Broadcast::channel('store.{storeId}.inventory.updates', function (User $user, int $storeId): bool {
     return (bool) $user->is_active
         && ($user->isAdministrator() || $user->isSales())
