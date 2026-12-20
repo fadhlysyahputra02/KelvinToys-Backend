@@ -32,7 +32,7 @@ Dokumen ini menjadi acuan resmi untuk tahap implementasi berikutnya. **Tahap 1 b
 - Desain autentikasi harus mendukung **Flutter Android** dan **Flutter Web (browser)** secara aman:
   - Token-based authentication (mis. Laravel Sanctum personal access tokens untuk mobile dan/atau cookie + CSRF atau bearer token yang aman untuk web) dengan HTTPS pada produksi dan penyimpanan token aman di klien.
   - Kebijakan sesi per role:
-    - **`sales`**: hanya boleh memiliki **satu sesi aktif**; login baru otomatis membatalkan/mencabut sesi lama.
+    - **`sales`**: hanya boleh memiliki **satu sesi aktif**; login di perangkat lain **ditolak** (`409 SALES_ALREADY_LOGGED_IN`) sampai perangkat utama logout atau sesinya kedaluwarsa (token mobile maks. `SANCTUM_TOKEN_EXPIRATION`, sesi Web maks. `SESSION_LIFETIME` tanpa aktivitas). Reset password/penonaktifan oleh admin mencabut sesi dan membebaskan kunci.
     - **`administrator`**: dapat memiliki **beberapa sesi aktif** sekaligus.
 
 ## 4. Produk, Satuan, & Harga (Diimplementasikan pada Tahap 3A)
@@ -89,6 +89,7 @@ Dokumen ini menjadi acuan resmi untuk tahap implementasi berikutnya. **Tahap 1 b
 - Nama tidak harus unik karena dua customer dapat memiliki nama yang sama; nama sama/mirip menampilkan kandidat untuk diperiksa administrator (`acknowledge_similar_name`).
 - Tidak ada hard delete dan tidak ada fitur gabung customer pada Tahap 3B; penonaktifan (`is_active = false`) mempertahankan record.
 - Customer nonaktif tidak dapat dipilih untuk pesanan baru.
+- **Penonaktifan otomatis:** customer aktif yang penjualan final terakhirnya sudah **lebih dari 15 hari** lalu dinonaktifkan otomatis oleh scheduler harian (`app:deactivate-inactive-customers`, 00.15 Asia/Jakarta). Patokannya transaksi **terakhir**, bukan jumlah riwayat — customer yang dulu sering beli tetap nonaktif bila 15 hari tidak bertransaksi. Customer yang belum pernah beli dinonaktifkan bila sudah lebih dari 15 hari sejak dibuat. Hanya penjualan final satu toko yang dihitung; pesanan batal/belum final tidak dihitung.
 - **Acuan untuk Tahap Pesanan Nanti (Belum Diimplementasikan pada Tahap 3B):**
   - `customer_id` menunjuk master customer jika dipilih; nama yang diketik manual pada pesanan **bukan** master customer walaupun tulisannya sama.
   - Nama customer saat transaksi perlu disimpan sebagai **snapshot** pada transaksi.

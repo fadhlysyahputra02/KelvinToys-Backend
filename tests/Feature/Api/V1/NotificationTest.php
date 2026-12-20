@@ -354,37 +354,47 @@ class NotificationTest extends TestCase
 
     public function test_finalize_notifies_sales_and_stock_threshold_transitions_only(): void
     {
-        // Stok 8 -> jual 4 -> sisa 4 (menipis, transisi melewati ambang 5).
-        $lowProduct = $this->createProduct(['item_code' => 'KT-NTF-LOW', 'sellable_stock' => 8]);
-        $order = $this->createDraftOrder($lowProduct, 4);
-        $this->as($this->salesToken)->postJson("/api/v1/orders/{$order->id}/confirm", [
-            'idempotency_key' => 'ntf-low-confirm',
-            'version' => (int) $order->version,
-        ])->assertOk();
-        $this->finalizeOrder($order);
+        // Ambang menipis: stok < 12 pcs. Transisi 14 -> 12 belum
+        // menipis, jadi belum ada peringatan.
+        $lowProduct = $this->createProduct(['item_code' => 'KT-NTF-LOW', 'sellable_stock' => 14]);
+        $sell = function (int $qty, string $key) use ($lowProduct): void {
+            $order = $this->createDraftOrder($lowProduct, $qty);
+            $this->as($this->salesToken)->postJson("/api/v1/orders/{$order->id}/confirm", [
+                'idempotency_key' => $key,
+                'version' => (int) $order->version,
+            ])->assertOk();
+            $this->finalizeOrder($order);
+        };
 
-        $finalized = $this->notificationsFor($this->sales, 'order.finalized');
-        $this->assertCount(1, $finalized);
-        $this->assertSame("/sales/pesanan/{$order->id}", $finalized->first()->target_path);
+        $sell(2, 'ntf-low-confirm-12');
+        $this->assertCount(0, $this->notificationsFor($this->admin1, 'stock.low'));
+        $this->assertCount(1, $this->notificationsFor($this->sales, 'order.finalized'));
 
+        // 12 -> 11 melewati ambang: admin toko ini diperingatkan.
+        $sell(1, 'ntf-low-confirm-11');
         foreach ([$this->admin1, $this->admin2] as $admin) {
             $low = $this->notificationsFor($admin, 'stock.low');
             $this->assertCount(1, $low);
             $this->assertSame("/admin/barang/{$lowProduct->id}", $low->first()->target_path);
-            $this->assertStringContainsString('tersisa 4 pcs', $low->first()->body);
+            $this->assertStringContainsString('tersisa 11 pcs', $low->first()->body);
         }
         $this->assertCount(0, $this->notificationsFor($this->sales, 'stock.low'));
+        $this->assertCount(0, $this->notificationsFor($this->adminB, 'stock.low'));
 
-        // Penjualan berikutnya saat stok sudah rendah: tanpa peringatan baru.
-        $order2 = $this->createDraftOrder($lowProduct, 1);
-        $this->as($this->salesToken)->postJson("/api/v1/orders/{$order2->id}/confirm", [
-            'idempotency_key' => 'ntf-low-confirm-2',
-            'version' => (int) $order2->version,
-        ])->assertOk();
-        $this->finalizeOrder($order2);
+        // Penjualan berikutnya saat stok sudah rendah (11 -> 10):
+        // tanpa peringatan baru (anti-spam transisi).
+        $sell(1, 'ntf-low-confirm-10');
         $this->assertCount(1, $this->notificationsFor($this->admin1, 'stock.low'));
 
-        // Stok habis: 3 -> jual 3 -> 0.
+        // Stok naik lagi ke >= 12 (restock) lalu turun lagi ke 11:
+        // peringatan baru boleh muncul.
+        $lowProduct->forceFill(['sellable_stock' => 13])->save();
+        $sell(1, 'ntf-low-confirm-12b');
+        $this->assertCount(1, $this->notificationsFor($this->admin1, 'stock.low'));
+        $sell(1, 'ntf-low-confirm-11b');
+        $this->assertCount(2, $this->notificationsFor($this->admin1, 'stock.low'));
+
+        // Stok habis tetap di 0: 3 -> jual 3 -> 0.
         $emptyProduct = $this->createProduct(['item_code' => 'KT-NTF-EMPTY', 'sellable_stock' => 3]);
         $order3 = $this->createDraftOrder($emptyProduct, 3);
         $this->as($this->salesToken)->postJson("/api/v1/orders/{$order3->id}/confirm", [

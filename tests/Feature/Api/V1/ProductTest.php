@@ -397,7 +397,7 @@ class ProductTest extends TestCase
         $this->assertSame('80000.00', (string) $product->fresh()->selling_price_piece);
     }
 
-    public function test_product_endpoints_reject_unauthenticated_and_replaced_sales_sessions(): void
+    public function test_product_endpoints_reject_unauthenticated_and_second_sales_login(): void
     {
         $this->getJson('/api/v1/products')->assertStatus(401);
 
@@ -412,11 +412,21 @@ class ProductTest extends TestCase
         ])->assertOk();
         $token1 = (string) $login1->json('data.token');
 
+        // Login kedua ditolak; sesi pertama tetap aktif.
         $this->app['auth']->forgetGuards();
         $this->postJson('/api/v1/auth/mobile/login', [
             'username' => 'sales_prod_session',
             'password' => 'SecretPass123!',
-        ])->assertOk();
+        ])->assertStatus(409)
+            ->assertJsonPath('error.code', 'SALES_ALREADY_LOGGED_IN');
+
+        $this->app['auth']->forgetGuards();
+        $this->withToken($token1)
+            ->getJson('/api/v1/products')
+            ->assertOk();
+
+        $this->app['auth']->forgetGuards();
+        $this->withToken($token1)->postJson('/api/v1/auth/logout')->assertOk();
 
         $this->app['auth']->forgetGuards();
         $this->withToken($token1)

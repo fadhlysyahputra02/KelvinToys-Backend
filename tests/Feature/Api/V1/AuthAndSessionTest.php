@@ -4,7 +4,9 @@ namespace Tests\Feature\Api\V1;
 
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Testing\TestResponse;
 use Tests\TestCase;
 
 class AuthAndSessionTest extends TestCase
@@ -140,165 +142,257 @@ class AuthAndSessionTest extends TestCase
         }
     }
 
-    public function test_sales_new_login_replaces_old_session_across_all_platform_combinations(): void
+    private function webLoginAttempt(string $username, string $password): TestResponse
     {
-        $sales = User::factory()->sales()->create([
-            'username' => 'single_session_sales',
-            'password' => Hash::make('SecretPass123!'),
-        ]);
-
-        // 1. Web -> Web
-        $csrf1 = $this->withHeaders(['Origin' => 'http://localhost:3000'])->get('/sanctum/csrf-cookie');
-        $xsrf1 = urldecode((string) $csrf1->getCookie('XSRF-TOKEN', false)?->getValue());
-
-        $this->withHeaders([
-            'Origin' => 'http://localhost:3000',
-            'X-XSRF-TOKEN' => $xsrf1,
-        ])->postJson('/api/v1/auth/web/login', [
-            'username' => 'single_session_sales',
-            'password' => 'SecretPass123!',
-        ])->assertOk();
-
-        $oldWebSessionVersion = (int) session('auth_version');
-
-        // Simulate second Web login on another browser (directly rotating auth_version via mobile/web)
-        $this->withSession(['auth_version' => $oldWebSessionVersion])
-            ->actingAs($sales->fresh(), 'web')
-            ->getJson('/api/v1/auth/me')
-            ->assertOk();
-
-        // New Web login rotates auth_version
-        $this->app['auth']->forgetGuards();
-        $this->flushSession();
-        $csrf2 = $this->withHeaders(['Origin' => 'http://localhost:3000'])->get('/sanctum/csrf-cookie');
-        $xsrf2 = urldecode((string) $csrf2->getCookie('XSRF-TOKEN', false)?->getValue());
-
-        $this->withHeaders([
-            'Origin' => 'http://localhost:3000',
-            'X-XSRF-TOKEN' => $xsrf2,
-        ])->postJson('/api/v1/auth/web/login', [
-            'username' => 'single_session_sales',
-            'password' => 'SecretPass123!',
-        ])->assertOk();
-
-        $newWebVersion = (int) session('auth_version');
-        $this->assertGreaterThan($oldWebSessionVersion, $newWebVersion);
-
-        // Old Web session with oldWebSessionVersion is rejected with SESSION_REPLACED
-        $this->withSession(['auth_version' => $oldWebSessionVersion])
-            ->actingAs($sales->fresh(), 'web')
-            ->getJson('/api/v1/auth/me')
-            ->assertStatus(401)
-            ->assertJsonPath('error.code', 'SESSION_REPLACED');
-
-        // 2. Web -> Android: Android login invalidates previous Web session
         $this->app['auth']->forgetGuards();
         $this->defaultHeaders = [];
-        $androidLogin1 = $this->postJson('/api/v1/auth/mobile/login', [
-            'username' => 'single_session_sales',
-            'password' => 'SecretPass123!',
-            'device_name' => 'Android-1',
-        ])->assertOk();
-        $androidToken1 = (string) $androidLogin1->json('data.token');
-
-        $this->withSession(['auth_version' => $newWebVersion])
-            ->actingAs($sales->fresh(), 'web')
-            ->getJson('/api/v1/auth/me')
-            ->assertStatus(401)
-            ->assertJsonPath('error.code', 'SESSION_REPLACED');
-
-        // 3. Android -> Android: Second Android login invalidates first Android token
-        $this->app['auth']->forgetGuards();
-        $this->defaultHeaders = [];
-        $androidLogin2 = $this->postJson('/api/v1/auth/mobile/login', [
-            'username' => 'single_session_sales',
-            'password' => 'SecretPass123!',
-            'device_name' => 'Android-2',
-        ])->assertOk();
-        $androidToken2 = (string) $androidLogin2->json('data.token');
-
-        $this->withToken($androidToken1)
-            ->getJson('/api/v1/auth/me')
-            ->assertStatus(401)
-            ->assertJsonPath('error.code', 'UNAUTHENTICATED');
-
-        $this->app['auth']->forgetGuards();
         $this->flushSession();
-        $this->defaultHeaders = [];
-        $this->withToken($androidToken2)
-            ->getJson('/api/v1/auth/me')
-            ->assertOk();
 
-        // 4. Android -> Web: Web login invalidates Android-2 token
-        $this->app['auth']->forgetGuards();
-        $this->flushSession();
-        $csrf3 = $this->withHeaders(['Origin' => 'http://localhost:3000'])->get('/sanctum/csrf-cookie');
-        $xsrf3 = urldecode((string) $csrf3->getCookie('XSRF-TOKEN', false)?->getValue());
-
-        $this->withHeaders([
-            'Origin' => 'http://localhost:3000',
-            'X-XSRF-TOKEN' => $xsrf3,
-        ])->postJson('/api/v1/auth/web/login', [
-            'username' => 'single_session_sales',
-            'password' => 'SecretPass123!',
-        ])->assertOk();
-
-        $this->app['auth']->forgetGuards();
-        $this->flushSession();
-        $this->defaultHeaders = [];
-        $this->withToken($androidToken2)
-            ->getJson('/api/v1/auth/me')
-            ->assertStatus(401)
-            ->assertJsonPath('error.code', 'UNAUTHENTICATED');
-    }
-
-    public function test_old_sales_session_logout_does_not_revoke_newest_session(): void
-    {
-        $sales = User::factory()->sales()->create([
-            'username' => 'sales_logout_race',
-            'password' => Hash::make('SecretPass123!'),
-        ]);
-
-        // Login 1 (Web)
         $csrf = $this->withHeaders(['Origin' => 'http://localhost:3000'])->get('/sanctum/csrf-cookie');
         $xsrf = urldecode((string) $csrf->getCookie('XSRF-TOKEN', false)?->getValue());
 
-        $this->withHeaders([
+        return $this->withHeaders([
             'Origin' => 'http://localhost:3000',
             'X-XSRF-TOKEN' => $xsrf,
         ])->postJson('/api/v1/auth/web/login', [
-            'username' => 'sales_logout_race',
-            'password' => 'SecretPass123!',
-        ])->assertOk();
-        $oldVersion = (int) session('auth_version');
+            'username' => $username,
+            'password' => $password,
+        ]);
+    }
 
-        // Login 2 (Mobile)
+    private function mobileLoginAttempt(string $username, string $password, ?string $bearerToken = null): TestResponse
+    {
         $this->app['auth']->forgetGuards();
         $this->defaultHeaders = [];
-        $mobileRes = $this->postJson('/api/v1/auth/mobile/login', [
+        $this->flushSession();
+
+        $request = $bearerToken !== null ? $this->withToken($bearerToken) : $this;
+
+        return $request->postJson('/api/v1/auth/mobile/login', [
+            'username' => $username,
+            'password' => $password,
+            'device_name' => 'Android-uji',
+        ]);
+    }
+
+    public function test_sales_second_login_is_rejected_until_first_device_logs_out(): void
+    {
+        User::factory()->sales()->create([
+            'username' => 'single_session_sales',
+            'password' => Hash::make('SecretPass123!'),
+        ]);
+
+        // Perangkat pertama (Android) login.
+        $token1 = (string) $this->mobileLoginAttempt('single_session_sales', 'SecretPass123!')
+            ->assertOk()
+            ->json('data.token');
+
+        // Perangkat kedua (Android lain maupun Web) ditolak dan sesi
+        // pertama tidak terganggu.
+        $this->mobileLoginAttempt('single_session_sales', 'SecretPass123!')
+            ->assertStatus(409)
+            ->assertJsonPath('success', false)
+            ->assertJsonPath('error.code', 'SALES_ALREADY_LOGGED_IN');
+
+        $this->webLoginAttempt('single_session_sales', 'SecretPass123!')
+            ->assertStatus(409)
+            ->assertJsonPath('error.code', 'SALES_ALREADY_LOGGED_IN');
+
+        $this->app['auth']->forgetGuards();
+        $this->defaultHeaders = [];
+        $this->withToken($token1)->getJson('/api/v1/auth/me')->assertOk();
+
+        // Setelah perangkat pertama logout, perangkat lain bisa login.
+        $this->app['auth']->forgetGuards();
+        $this->withToken($token1)->postJson('/api/v1/auth/logout')->assertOk();
+
+        $token2 = (string) $this->mobileLoginAttempt('single_session_sales', 'SecretPass123!')
+            ->assertOk()
+            ->json('data.token');
+        $this->assertNotSame($token1, $token2);
+
+        // Login ulang dari aplikasi yang sama (membawa token aktifnya)
+        // diizinkan dan token lama dirotasi.
+        $token3 = (string) $this->mobileLoginAttempt('single_session_sales', 'SecretPass123!', $token2)
+            ->assertOk()
+            ->json('data.token');
+
+        $this->app['auth']->forgetGuards();
+        $this->defaultHeaders = [];
+        $this->withToken($token2)->getJson('/api/v1/auth/me')->assertStatus(401);
+
+        $this->app['auth']->forgetGuards();
+        $this->defaultHeaders = [];
+        $this->withToken($token3)->postJson('/api/v1/auth/logout')->assertOk();
+
+    }
+
+    public function test_active_web_session_locks_sales_login_and_expired_sessions_do_not(): void
+    {
+        $sales = User::factory()->sales()->create([
+            'username' => 'single_session_sales',
+            'password' => Hash::make('SecretPass123!'),
+        ]);
+
+        // Sesi Web aktif (baris sessions) mengunci login mobile
+        // dan Web lain.
+        DB::table('sessions')->insert([
+            'id' => 'sesi-web-perangkat-utama',
+            'user_id' => $sales->id,
+            'ip_address' => '127.0.0.1',
+            'user_agent' => 'browser-uji',
+            'payload' => '',
+            'last_activity' => now()->timestamp,
+        ]);
+
+        $this->mobileLoginAttempt('single_session_sales', 'SecretPass123!')
+            ->assertStatus(409)
+            ->assertJsonPath('error.code', 'SALES_ALREADY_LOGGED_IN');
+
+        $this->webLoginAttempt('single_session_sales', 'SecretPass123!')
+            ->assertStatus(409)
+            ->assertJsonPath('error.code', 'SALES_ALREADY_LOGGED_IN');
+
+        // Sesi web yang sudah kedaluwarsa (lewat SESSION_LIFETIME
+        // tanpa aktivitas) tidak mengunci selamanya.
+        DB::table('sessions')
+            ->where('id', 'sesi-web-perangkat-utama')
+            ->update([
+                'last_activity' => now()
+                    ->subMinutes(((int) config('session.lifetime', 120)) + 1)
+                    ->timestamp,
+            ]);
+
+        $token4 = (string) $this->mobileLoginAttempt('single_session_sales', 'SecretPass123!')
+            ->assertOk()
+            ->json('data.token');
+
+        // Token yang sudah kedaluwarsa juga tidak mengunci.
+        DB::table('personal_access_tokens')
+            ->where('tokenable_id', $sales->id)
+            ->update(['expires_at' => now()->subMinute()]);
+
+        $this->mobileLoginAttempt('single_session_sales', 'SecretPass123!')
+            ->assertOk();
+
+        $this->app['auth']->forgetGuards();
+        $this->defaultHeaders = [];
+        $this->withToken($token4)->getJson('/api/v1/auth/me')->assertStatus(401);
+    }
+
+    public function test_real_web_login_session_row_locks_mobile_login(): void
+    {
+        // Production memakai SESSION_DRIVER=database; buktikan baris
+        // sessions yang ditulis login web benar-benar mengunci.
+        config(['session.driver' => 'database']);
+        $this->app->forgetInstance('session');
+        $this->app->forgetInstance('session.store');
+
+        $sales = User::factory()->sales()->create([
+            'username' => 'sales_web_asli',
+            'password' => Hash::make('SecretPass123!'),
+        ]);
+
+        $this->webLoginAttempt('sales_web_asli', 'SecretPass123!')->assertOk();
+        $this->assertDatabaseHas('sessions', ['user_id' => $sales->id]);
+
+        $this->mobileLoginAttempt('sales_web_asli', 'SecretPass123!')
+            ->assertStatus(409)
+            ->assertJsonPath('error.code', 'SALES_ALREADY_LOGGED_IN');
+
+    }
+
+    public function test_sales_login_lock_is_freed_by_admin_password_reset_and_deactivation(): void
+    {
+        $admin = User::factory()->administrator()->create();
+        $adminToken = $admin->createToken('admin-device')->plainTextToken;
+
+        $sales = User::factory()->sales()->create([
+            'username' => 'sales_dikunci',
+            'password' => Hash::make('SecretPass123!'),
+        ]);
+        // Sesi web aktif yang harus ikut dicabut saat reset/nonaktif.
+        DB::table('sessions')->insert([
+            'id' => 'sesi-web-sales-dikunci',
+            'user_id' => $sales->id,
+            'ip_address' => '127.0.0.1',
+            'user_agent' => 'browser-uji',
+            'payload' => '',
+            'last_activity' => now()->timestamp,
+        ]);
+
+        $this->mobileLoginAttempt('sales_dikunci', 'SecretPass123!')
+            ->assertStatus(409)
+            ->assertJsonPath('error.code', 'SALES_ALREADY_LOGGED_IN');
+
+        // Reset password oleh admin mencabut sesi dan membebaskan kunci.
+        $this->app['auth']->forgetGuards();
+        $this->defaultHeaders = [];
+        $this->withToken($adminToken)
+            ->postJson("/api/v1/admin/sales/{$sales->id}/reset-password", [
+                'password' => 'PasswordBaru123!',
+            ])
+            ->assertOk();
+        $this->assertDatabaseMissing('sessions', ['id' => 'sesi-web-sales-dikunci']);
+
+        $token = (string) $this->mobileLoginAttempt('sales_dikunci', 'PasswordBaru123!')
+            ->assertOk()
+            ->json('data.token');
+
+        $this->mobileLoginAttempt('sales_dikunci', 'PasswordBaru123!')
+            ->assertStatus(409)
+            ->assertJsonPath('error.code', 'SALES_ALREADY_LOGGED_IN');
+
+        // Dinonaktifkan: sesi dicabut; diaktifkan lagi: bisa login.
+        $this->app['auth']->forgetGuards();
+        $this->defaultHeaders = [];
+        $this->withToken($adminToken)
+            ->patchJson("/api/v1/admin/sales/{$sales->id}/status", ['is_active' => false])
+            ->assertOk();
+
+        $this->app['auth']->forgetGuards();
+        $this->defaultHeaders = [];
+        $this->withToken($token)->getJson('/api/v1/auth/me')->assertStatus(401);
+
+        $this->app['auth']->forgetGuards();
+        $this->defaultHeaders = [];
+        $this->withToken($adminToken)
+            ->patchJson("/api/v1/admin/sales/{$sales->id}/status", ['is_active' => true])
+            ->assertOk();
+
+        $this->mobileLoginAttempt('sales_dikunci', 'PasswordBaru123!')->assertOk();
+    }
+
+    public function test_stale_sales_session_logout_does_not_revoke_active_session(): void
+    {
+        $sales = User::factory()->sales()->create([
             'username' => 'sales_logout_race',
-            'password' => 'SecretPass123!',
-        ])->assertOk();
-        $newestToken = (string) $mobileRes->json('data.token');
+            'password' => Hash::make('SecretPass123!'),
+        ]);
 
-        // Old Web session tries to call /auth/logout
-        $csrfOld = $this->withHeaders(['Origin' => 'http://localhost:3000'])->get('/sanctum/csrf-cookie');
-        $xsrfOld = urldecode((string) $csrfOld->getCookie('XSRF-TOKEN', false)?->getValue());
+        $token = (string) $this->mobileLoginAttempt('sales_logout_race', 'SecretPass123!')
+            ->assertOk()
+            ->json('data.token');
 
-        $this->withSession(['auth_version' => $oldVersion])
+        // Sesi web lama dengan auth_version basi (mis. sebelum reset
+        // password) tidak bisa logout atas nama sesi aktif.
+        $csrf = $this->withHeaders(['Origin' => 'http://localhost:3000'])->get('/sanctum/csrf-cookie');
+        $xsrf = urldecode((string) $csrf->getCookie('XSRF-TOKEN', false)?->getValue());
+
+        $this->withSession(['auth_version' => ((int) $sales->auth_version) + 99])
             ->actingAs($sales->fresh(), 'web')
             ->withHeaders([
                 'Origin' => 'http://localhost:3000',
-                'X-XSRF-TOKEN' => $xsrfOld,
+                'X-XSRF-TOKEN' => $xsrf,
             ])
             ->postJson('/api/v1/auth/logout')
             ->assertStatus(401)
             ->assertJsonPath('error.code', 'SESSION_REPLACED');
 
-        // Newest mobile session must still be active
         $this->app['auth']->forgetGuards();
         $this->defaultHeaders = [];
-        $this->withToken($newestToken)
+        $this->flushSession();
+        $this->withToken($token)
             ->getJson('/api/v1/auth/me')
             ->assertOk()
             ->assertJsonPath('data.user.username', 'sales_logout_race');
