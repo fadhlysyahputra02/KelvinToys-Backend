@@ -47,6 +47,7 @@ class ProductImportService
 
     public function __construct(
         private readonly StockReceiptService $receiptService,
+        private readonly AppNotificationService $notifications,
     ) {}
 
     /**
@@ -134,6 +135,8 @@ class ProductImportService
                 'ip_address' => $ipAddress,
                 'user_agent' => $userAgent,
             ]);
+
+            $this->notifyImportFinished($import, $summary, $fileName, $actor);
 
             return [
                 'import_id' => $import->id,
@@ -1327,6 +1330,33 @@ class ProductImportService
 
             return;
         }
+    }
+
+    /**
+     * Notifikasi hasil import untuk admin toko, termasuk pelaku
+     * (hasil kerjanya sendiri). Dedupe per sesi import sehingga
+     * klik ganda/retry dengan key yang sama tidak menggandakan.
+     *
+     * @param  array<string, mixed>  $summary
+     */
+    private function notifyImportFinished(ProductImport $import, array $summary, string $fileName, User $actor): void
+    {
+        $failed = (int) ($summary['failed'] ?? 0);
+        $partial = $failed > 0;
+
+        $this->notifications->notifyAdmins(
+            storeId: (int) $actor->store_id,
+            exceptUserId: null,
+            type: $partial ? 'import.partial' : 'import.completed',
+            title: $partial ? 'Import barang selesai sebagian' : 'Import barang selesai',
+            body: "Import {$fileName} oleh {$actor->name}: {$summary['create']} barang baru, "
+                ."{$summary['update']} diperbarui, {$summary['skipped']} dilewati, {$failed} gagal "
+                ."dari {$summary['total_rows']} baris.",
+            targetType: 'product_import',
+            targetId: (int) $import->id,
+            targetPath: '/admin/barang/import',
+            dedupeKey: "product_import:{$import->id}:finished",
+        );
     }
 
     /**

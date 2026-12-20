@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api\V1\Admin;
 use App\Http\Controllers\Controller;
 use App\Models\AuditLog;
 use App\Models\User;
+use App\Services\AppNotificationService;
 use App\Support\ApiResponse;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -48,6 +49,10 @@ class SalesController extends Controller
         'idempotency_keys' => ['actor_id'],
         'audit_logs' => ['actor_id'],
     ];
+
+    public function __construct(
+        private readonly AppNotificationService $notifications,
+    ) {}
 
     public function index(Request $request): JsonResponse
     {
@@ -129,6 +134,18 @@ class SalesController extends Controller
                 'ip_address' => $request->ip(),
                 'user_agent' => $request->userAgent(),
             ]);
+
+            $this->notifications->notifyAdmins(
+                storeId: (int) $actor->store_id,
+                exceptUserId: (int) $actor->id,
+                type: 'sales_account.created',
+                title: 'Akun sales baru dibuat',
+                body: "Akun sales {$user->name} ({$user->username}) dibuat oleh {$actor->name}.",
+                targetType: 'user',
+                targetId: (int) $user->id,
+                targetPath: '/admin/pengguna-sales',
+                dedupeKey: "sales_account:{$user->id}:created",
+            );
 
             return $user;
         });
@@ -220,6 +237,20 @@ class SalesController extends Controller
                 'ip_address' => $request->ip(),
                 'user_agent' => $request->userAgent(),
             ]);
+
+            if ($beforeStatus && ! $newStatus) {
+                $this->notifications->notifyAdmins(
+                    storeId: (int) $actor->store_id,
+                    exceptUserId: (int) $actor->id,
+                    type: 'sales_account.deactivated',
+                    title: 'Akun sales dinonaktifkan',
+                    body: "Akun sales {$user->name} ({$user->username}) dinonaktifkan oleh {$actor->name}.",
+                    targetType: 'user',
+                    targetId: (int) $user->id,
+                    targetPath: '/admin/pengguna-sales',
+                    dedupeKey: "sales_account:{$user->id}:deactivated:v{$user->auth_version}",
+                );
+            }
 
             return $user;
         });
@@ -331,6 +362,19 @@ class SalesController extends Controller
                     'user_agent' => $request->userAgent(),
                 ]);
 
+                $this->notifications->notifyAdmins(
+                    storeId: (int) $actor->store_id,
+                    exceptUserId: (int) $actor->id,
+                    type: 'sales_account.deactivated',
+                    title: 'Akun sales dinonaktifkan',
+                    body: "Akun sales {$snapshot['name']} ({$snapshot['username']}) dinonaktifkan oleh {$actor->name} "
+                        .'karena penghapusan permanen tidak bisa dilakukan (sudah ada riwayat).',
+                    targetType: 'user',
+                    targetId: (int) $snapshot['id'],
+                    targetPath: '/admin/pengguna-sales',
+                    dedupeKey: "sales_account:{$snapshot['id']}:deactivated:v{$user->auth_version}",
+                );
+
                 return [
                     'result' => 'deactivated',
                     'deleted' => false,
@@ -360,6 +404,18 @@ class SalesController extends Controller
                 'ip_address' => $request->ip(),
                 'user_agent' => $request->userAgent(),
             ]);
+
+            $this->notifications->notifyAdmins(
+                storeId: (int) $actor->store_id,
+                exceptUserId: (int) $actor->id,
+                type: 'sales_account.deleted',
+                title: 'Akun sales dihapus',
+                body: "Akun sales {$snapshot['name']} ({$snapshot['username']}) dihapus permanen oleh {$actor->name}.",
+                targetType: 'user',
+                targetId: (int) $snapshot['id'],
+                targetPath: '/admin/pengguna-sales',
+                dedupeKey: "sales_account:{$snapshot['id']}:deleted",
+            );
 
             return [
                 'result' => 'deleted',
