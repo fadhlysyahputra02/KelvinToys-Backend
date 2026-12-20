@@ -43,11 +43,11 @@ class AuthController extends Controller
                 return ['status' => 'invalid'];
             }
 
-            if ($user->isSales() && $this->loginLock->hasActiveSession(
+            if ($user->isSingleDeviceRole() && $this->loginLock->hasActiveSession(
                 $user,
                 exceptSessionId: $currentWebUserId === $user->id ? $currentSessionId : null,
             )) {
-                return ['status' => 'already_logged_in'];
+                return ['status' => 'already_logged_in', 'role' => $user->role];
             }
 
             Auth::guard('web')->login($user);
@@ -67,7 +67,7 @@ class AuthController extends Controller
         }
 
         if ($result['status'] === 'already_logged_in') {
-            return $this->salesAlreadyLoggedIn();
+            return $this->alreadyLoggedIn($result['role'] ?? User::ROLE_SALES);
         }
 
         return ApiResponse::success([
@@ -108,8 +108,8 @@ class AuthController extends Controller
                     ? (int) $presentedToken->id
                     : null;
 
-            if ($user->isSales() && $this->loginLock->hasActiveSession($user, exceptTokenId: $ownTokenId)) {
-                return ['status' => 'already_logged_in'];
+            if ($user->isSingleDeviceRole() && $this->loginLock->hasActiveSession($user, exceptTokenId: $ownTokenId)) {
+                return ['status' => 'already_logged_in', 'role' => $user->role];
             }
 
             if ($ownTokenId !== null) {
@@ -143,7 +143,7 @@ class AuthController extends Controller
         }
 
         if ($result['status'] === 'already_logged_in') {
-            return $this->salesAlreadyLoggedIn();
+            return $this->alreadyLoggedIn($result['role'] ?? User::ROLE_SALES);
         }
 
         unset($result['status']);
@@ -279,7 +279,7 @@ class AuthController extends Controller
         $token = $user->currentAccessToken();
 
         if ($token instanceof PersonalAccessToken) {
-            // Menghapus token membebaskan kunci login sales.
+            // Menghapus token membebaskan kunci login sales/gudang.
             $token->delete();
         } else {
             $sessionId = $request->hasSession() ? $request->session()->getId() : null;
@@ -292,7 +292,7 @@ class AuthController extends Controller
             }
 
             // Pastikan baris sesi lama benar-benar hilang agar kunci
-            // login sales bebas, apa pun driver sesinya.
+            // login sales/gudang bebas, apa pun driver sesinya.
             if ($sessionId !== null) {
                 DB::table('sessions')->where('id', $sessionId)->delete();
             }
@@ -324,11 +324,18 @@ class AuthController extends Controller
         );
     }
 
-    private function salesAlreadyLoggedIn(): JsonResponse
+    /**
+     * Kunci satu perangkat berlaku konsisten untuk sales dan gudang.
+     * Kode sales lama dipertahankan demi kompatibilitas aplikasi yang
+     * sudah terpasang; gudang memakai kode generik baru.
+     */
+    private function alreadyLoggedIn(string $role): JsonResponse
     {
+        $label = $role === User::ROLE_WAREHOUSE ? 'gudang' : 'sales';
+
         return ApiResponse::error(
-            'SALES_ALREADY_LOGGED_IN',
-            'Akun sales ini sedang login di perangkat lain. Logout dulu dari perangkat tersebut, lalu coba lagi.',
+            $role === User::ROLE_WAREHOUSE ? 'ACCOUNT_ALREADY_LOGGED_IN' : 'SALES_ALREADY_LOGGED_IN',
+            "Akun {$label} ini sedang login di perangkat lain. Logout dulu dari perangkat tersebut, lalu coba lagi.",
             409,
         );
     }

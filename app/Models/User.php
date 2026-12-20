@@ -18,6 +18,8 @@ class User extends Authenticatable
 
     public const ROLE_SALES = 'sales';
 
+    public const ROLE_WAREHOUSE = 'warehouse';
+
     /** @use HasFactory<UserFactory> */
     use HasApiTokens, HasFactory;
 
@@ -49,6 +51,20 @@ class User extends Authenticatable
     public function isSales(): bool
     {
         return $this->role === self::ROLE_SALES;
+    }
+
+    public function isWarehouse(): bool
+    {
+        return $this->role === self::ROLE_WAREHOUSE;
+    }
+
+    /**
+     * Role lapangan yang dikunci satu perangkat saat login (sales &
+     * gudang). Administrator tidak dibatasi.
+     */
+    public function isSingleDeviceRole(): bool
+    {
+        return $this->isSales() || $this->isWarehouse();
     }
 
     /**

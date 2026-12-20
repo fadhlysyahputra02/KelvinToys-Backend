@@ -41,7 +41,7 @@ class InventoryController extends Controller
         $query = Product::query()
             ->withSum('activeTemporaryHolds as temp_reserved_stock', 'held_pieces');
 
-        if ($user->isSales()) {
+        if ($user->isSales() || $user->isWarehouse()) {
             $query->where('is_active', true);
         } elseif (array_key_exists('is_active', $validated)) {
             $query->where('is_active', (bool) $validated['is_active']);
@@ -69,7 +69,9 @@ class InventoryController extends Controller
         $items = collect($paginator->items())->map(
             fn (Product $product): array => $user->isAdministrator()
                 ? $product->toAdminInventoryArray()
-                : $product->toSalesInventoryArray()
+                : ($user->isWarehouse()
+                    ? $product->toWarehouseInventoryArray()
+                    : $product->toSalesInventoryArray())
         )->all();
 
         return ApiResponse::success([
@@ -90,7 +92,7 @@ class InventoryController extends Controller
 
         $query = Product::query()
             ->withSum('activeTemporaryHolds as temp_reserved_stock', 'held_pieces');
-        if ($user->isSales()) {
+        if ($user->isSales() || $user->isWarehouse()) {
             $query->where('is_active', true);
         }
 
@@ -99,7 +101,9 @@ class InventoryController extends Controller
         return ApiResponse::success([
             'product' => $user->isAdministrator()
                 ? $product->toAdminInventoryArray()
-                : $product->toSalesInventoryArray(),
+                : ($user->isWarehouse()
+                    ? $product->toWarehouseInventoryArray()
+                    : $product->toSalesInventoryArray()),
         ]);
     }
 }

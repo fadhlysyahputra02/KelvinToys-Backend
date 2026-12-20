@@ -1,0 +1,414 @@
+<?php
+
+namespace App\Http\Controllers\Api\V1\Admin;
+
+use App\Http\Controllers\Controller;
+use App\Models\AuditLog;
+use App\Models\User;
+use App\Services\AppNotificationService;
+use App\Services\SalesLoginLockService;
+use App\Support\ApiResponse;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\Rule;
+
+/**
+ * Pengelolaan akun gudang oleh administrator toko yang sama, mengikuti
+ * pola akun sales: buat, ubah nama, aktif/nonaktif, reset password,
+ * hapus. Menonaktifkan/reset/hapus mencabut seluruh sesi sehingga
+ * kunci login satu perangkat gudang lepas.
+ *
+ * Hapus: akun tanpa riwayat dihapus permanen; akun yang sudah pernah
+ * mencentang/menyelesaikan checklist, menyesuaikan stok, atau menjadi
+ * aktor audit hanya dinonaktifkan agar atribusi riwayat tetap utuh.
+ */
+class WarehouseUserController extends Controller
+{
+    /**
+     * @var array<string, list<string>>
+     */
+    private const HISTORY_REFERENCES = [
+        'warehouse_checklists' => ['completed_by'],
+        'warehouse_checklist_items' => ['checked_by'],
+        'stock_movements' => ['actor_id'],
+        'stock_operations' => ['actor_id'],
+        'idempotency_keys' => ['actor_id'],
+        'audit_logs' => ['actor_id'],
+    ];
+
+    public function __construct(
+        private readonly AppNotificationService $notifications,
+        private readonly SalesLoginLockService $loginLock,
+    ) {}
+
+    public function index(Request $request): JsonResponse
+    {
+        $validated = $request->validate([
+            'per_page' => ['nullable', 'integer', 'min:1', 'max:100'],
+            'search' => ['nullable', 'string', 'max:64'],
+            'is_active' => ['nullable', 'boolean'],
+        ]);
+
+        /** @var User $actor */
+        $actor = $request->user();
+        $perPage = (int) ($validated['per_page'] ?? 15);
+
+        $query = User::query()
+            ->where('store_id', $actor->store_id)
+            ->where('role', User::ROLE_WAREHOUSE)
+            ->orderByDesc('id');
+
+        if (! empty($validated['search'])) {
+            $search = trim((string) $validated['search']);
+            $query->where(function ($q) use ($search): void {
+                $q->where('name', 'like', "%{$search}%")
+                    ->orWhere('username', 'like', "%{$search}%");
+            });
+        }
+
+        if (array_key_exists('is_active', $validated)) {
+            $query->where('is_active', (bool) $validated['is_active']);
+        }
+
+        $paginator = $query->paginate($perPage);
+
+        return ApiResponse::success([
+            'items' => collect($paginator->items())->map(fn (User $user): array => $user->toApiArray())->all(),
+            'pagination' => [
+                'current_page' => $paginator->currentPage(),
+                'per_page' => $paginator->perPage(),
+                'total' => $paginator->total(),
+                'last_page' => $paginator->lastPage(),
+            ],
+        ]);
+    }
+
+    public function store(Request $request): JsonResponse
+    {
+        $validated = $request->validate([
+            'name' => ['required', 'string', 'max:255'],
+            'username' => ['required', 'string', 'alpha_dash', 'min:3', 'max:64', Rule::unique('users', 'username')],
+            'password' => ['required', 'string', 'min:8', 'max:128'],
+            'is_active' => ['nullable', 'boolean'],
+        ]);
+
+        /** @var User $actor */
+        $actor = $request->user();
+
+        $warehouse = DB::transaction(function () use ($validated, $actor, $request): User {
+            $user = new User;
+            $user->store_id = $actor->store_id;
+            $user->name = $validated['name'];
+            $user->username = $validated['username'];
+            $user->password = $validated['password'];
+            $user->role = User::ROLE_WAREHOUSE;
+            $user->is_active = array_key_exists('is_active', $validated) ? (bool) $validated['is_active'] : true;
+            $user->auth_version = 1;
+            $user->save();
+
+            AuditLog::query()->create([
+                'actor_id' => $actor->id,
+                'target_id' => $user->id,
+                'action' => 'warehouse.created',
+                'changes' => [
+                    'after' => [
+                        'name' => $user->name,
+                        'username' => $user->username,
+                        'role' => $user->role,
+                        'is_active' => $user->is_active,
+                    ],
+                ],
+                'ip_address' => $request->ip(),
+                'user_agent' => $request->userAgent(),
+            ]);
+
+            $this->notifications->notifyAdmins(
+                storeId: (int) $actor->store_id,
+                exceptUserId: (int) $actor->id,
+                type: 'warehouse_account.created',
+                title: 'Akun gudang baru dibuat',
+                body: "Akun gudang {$user->name} ({$user->username}) dibuat oleh {$actor->name}.",
+                targetType: 'user',
+                targetId: (int) $user->id,
+                targetPath: '/admin/pengguna-gudang',
+                dedupeKey: "warehouse_account:{$user->id}:created",
+            );
+
+            return $user;
+        });
+
+        return ApiResponse::success([
+            'user' => $warehouse->toApiArray(),
+        ], 201);
+    }
+
+    public function update(Request $request, int $id): JsonResponse
+    {
+        $validated = $request->validate([
+            'name' => ['required', 'string', 'max:255'],
+        ]);
+
+        /** @var User $actor */
+        $actor = $request->user();
+
+        $warehouse = DB::transaction(function () use ($id, $validated, $actor, $request): User {
+            $user = $this->findWarehouseUser($actor, $id);
+
+            $beforeName = $user->name;
+            $user->name = $validated['name'];
+            $user->save();
+
+            AuditLog::query()->create([
+                'actor_id' => $actor->id,
+                'target_id' => $user->id,
+                'action' => 'warehouse.updated',
+                'changes' => [
+                    'before' => ['name' => $beforeName],
+                    'after' => ['name' => $user->name],
+                ],
+                'ip_address' => $request->ip(),
+                'user_agent' => $request->userAgent(),
+            ]);
+
+            return $user;
+        });
+
+        return ApiResponse::success([
+            'user' => $warehouse->toApiArray(),
+        ]);
+    }
+
+    public function updateStatus(Request $request, int $id): JsonResponse
+    {
+        $validated = $request->validate([
+            'is_active' => ['required', 'boolean'],
+        ]);
+
+        /** @var User $actor */
+        $actor = $request->user();
+        $newStatus = (bool) $validated['is_active'];
+
+        $warehouse = DB::transaction(function () use ($id, $newStatus, $actor, $request): User {
+            $user = $this->findWarehouseUser($actor, $id);
+
+            $beforeStatus = (bool) $user->is_active;
+            $user->is_active = $newStatus;
+
+            if (! $newStatus) {
+                $user->auth_version = ((int) $user->auth_version) + 1;
+            }
+
+            $user->save();
+
+            if (! $newStatus) {
+                $this->loginLock->revokeAllSessions($user);
+            }
+
+            AuditLog::query()->create([
+                'actor_id' => $actor->id,
+                'target_id' => $user->id,
+                'action' => 'warehouse.status_updated',
+                'changes' => [
+                    'before' => ['is_active' => $beforeStatus],
+                    'after' => ['is_active' => $user->is_active],
+                    'sessions_revoked' => ! $newStatus,
+                ],
+                'ip_address' => $request->ip(),
+                'user_agent' => $request->userAgent(),
+            ]);
+
+            if ($beforeStatus && ! $newStatus) {
+                $this->notifications->notifyAdmins(
+                    storeId: (int) $actor->store_id,
+                    exceptUserId: (int) $actor->id,
+                    type: 'warehouse_account.deactivated',
+                    title: 'Akun gudang dinonaktifkan',
+                    body: "Akun gudang {$user->name} ({$user->username}) dinonaktifkan oleh {$actor->name}.",
+                    targetType: 'user',
+                    targetId: (int) $user->id,
+                    targetPath: '/admin/pengguna-gudang',
+                    dedupeKey: "warehouse_account:{$user->id}:deactivated:v{$user->auth_version}",
+                );
+            }
+
+            return $user;
+        });
+
+        return ApiResponse::success([
+            'user' => $warehouse->toApiArray(),
+        ]);
+    }
+
+    public function resetPassword(Request $request, int $id): JsonResponse
+    {
+        $validated = $request->validate([
+            'password' => ['required', 'string', 'min:8', 'max:128'],
+        ]);
+
+        /** @var User $actor */
+        $actor = $request->user();
+
+        DB::transaction(function () use ($id, $validated, $actor, $request): void {
+            $user = $this->findWarehouseUser($actor, $id);
+
+            $user->password = $validated['password'];
+            $user->auth_version = ((int) $user->auth_version) + 1;
+            $user->save();
+
+            $this->loginLock->revokeAllSessions($user);
+
+            AuditLog::query()->create([
+                'actor_id' => $actor->id,
+                'target_id' => $user->id,
+                'action' => 'warehouse.password_reset',
+                'changes' => [
+                    'sessions_revoked' => true,
+                ],
+                'ip_address' => $request->ip(),
+                'user_agent' => $request->userAgent(),
+            ]);
+        });
+
+        return ApiResponse::success([
+            'message' => 'Password akun gudang berhasil direset dan seluruh sesi aktif telah dicabut.',
+        ]);
+    }
+
+    public function destroy(Request $request, int $id): JsonResponse
+    {
+        /** @var User $actor */
+        $actor = $request->user();
+
+        $result = DB::transaction(function () use ($id, $actor, $request): array {
+            $user = $this->findWarehouseUser($actor, $id);
+
+            $snapshot = [
+                'id' => (int) $user->id,
+                'name' => $user->name,
+                'username' => $user->username,
+                'role' => $user->role,
+                'is_active' => (bool) $user->is_active,
+                'store_id' => $user->store_id !== null ? (int) $user->store_id : null,
+            ];
+
+            $hasHistory = $this->hasHistory((int) $user->id);
+
+            $this->loginLock->revokeAllSessions($user);
+
+            if ($hasHistory) {
+                $user->is_active = false;
+                $user->auth_version = ((int) $user->auth_version) + 1;
+                $user->save();
+
+                AuditLog::query()->create([
+                    'store_id' => $actor->store_id,
+                    'actor_id' => $actor->id,
+                    'target_id' => $user->id,
+                    'target_type' => 'user',
+                    'entity_id' => $user->id,
+                    'action' => 'warehouse.deactivated_on_delete',
+                    'changes' => [
+                        'before' => $snapshot,
+                        'after' => ['is_active' => false],
+                        'has_history' => true,
+                        'sessions_revoked' => true,
+                    ],
+                    'ip_address' => $request->ip(),
+                    'user_agent' => $request->userAgent(),
+                ]);
+
+                $this->notifications->notifyAdmins(
+                    storeId: (int) $actor->store_id,
+                    exceptUserId: (int) $actor->id,
+                    type: 'warehouse_account.deactivated',
+                    title: 'Akun gudang dinonaktifkan',
+                    body: "Akun gudang {$snapshot['name']} ({$snapshot['username']}) dinonaktifkan oleh {$actor->name} "
+                        .'karena penghapusan permanen tidak bisa dilakukan (sudah ada riwayat).',
+                    targetType: 'user',
+                    targetId: (int) $snapshot['id'],
+                    targetPath: '/admin/pengguna-gudang',
+                    dedupeKey: "warehouse_account:{$snapshot['id']}:deactivated:v{$user->auth_version}",
+                );
+
+                return [
+                    'result' => 'deactivated',
+                    'deleted' => false,
+                    'deactivated' => true,
+                    'has_history' => true,
+                    'message' => "Akun gudang \"{$snapshot['name']}\" ({$snapshot['username']}) tidak dihapus permanen karena sudah memiliki riwayat checklist/penyesuaian stok. Akun telah dinonaktifkan dan seluruh sesi aktifnya dicabut agar riwayat tetap utuh.",
+                    'user' => $user->toApiArray(),
+                ];
+            }
+
+            $user->delete();
+
+            AuditLog::query()->create([
+                'store_id' => $actor->store_id,
+                'actor_id' => $actor->id,
+                'target_id' => null,
+                'target_type' => 'user',
+                'entity_id' => $snapshot['id'],
+                'action' => 'warehouse.deleted',
+                'changes' => [
+                    'before' => $snapshot,
+                    'has_history' => false,
+                    'sessions_revoked' => true,
+                ],
+                'ip_address' => $request->ip(),
+                'user_agent' => $request->userAgent(),
+            ]);
+
+            $this->notifications->notifyAdmins(
+                storeId: (int) $actor->store_id,
+                exceptUserId: (int) $actor->id,
+                type: 'warehouse_account.deleted',
+                title: 'Akun gudang dihapus',
+                body: "Akun gudang {$snapshot['name']} ({$snapshot['username']}) dihapus permanen oleh {$actor->name}.",
+                targetType: 'user',
+                targetId: (int) $snapshot['id'],
+                targetPath: '/admin/pengguna-gudang',
+                dedupeKey: "warehouse_account:{$snapshot['id']}:deleted",
+            );
+
+            return [
+                'result' => 'deleted',
+                'deleted' => true,
+                'deactivated' => false,
+                'has_history' => false,
+                'message' => "Akun gudang \"{$snapshot['name']}\" ({$snapshot['username']}) berhasil dihapus permanen.",
+                'user' => $snapshot,
+            ];
+        });
+
+        return ApiResponse::success($result);
+    }
+
+    private function findWarehouseUser(User $actor, int $id): User
+    {
+        return User::query()
+            ->where('store_id', $actor->store_id)
+            ->where('role', User::ROLE_WAREHOUSE)
+            ->lockForUpdate()
+            ->findOrFail($id);
+    }
+
+    private function hasHistory(int $userId): bool
+    {
+        foreach (self::HISTORY_REFERENCES as $table => $columns) {
+            $exists = DB::table($table)
+                ->where(function ($query) use ($columns, $userId): void {
+                    foreach ($columns as $column) {
+                        $query->orWhere($column, $userId);
+                    }
+                })
+                ->exists();
+
+            if ($exists) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+}

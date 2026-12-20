@@ -134,6 +134,33 @@ class Product extends Model
     }
 
     /**
+     * Warehouse-safe inventory summary: qty fisik saja, tanpa harga jual
+     * dan tanpa modal. Gudang hanya boleh melihat/mengubah qty.
+     *
+     * @return array<string, mixed>
+     */
+    public function toWarehouseInventoryArray(): array
+    {
+        $tempHold = $this->activeTemporaryHeldStock();
+
+        return [
+            'id' => $this->id,
+            'item_code' => $this->item_code,
+            'name' => $this->name,
+            'pieces_per_box' => (int) $this->pieces_per_box,
+            'sellable_stock' => (int) $this->sellable_stock,
+            'reserved_stock' => (int) $this->reserved_stock,
+            'temp_reserved_stock' => $tempHold,
+            'available_stock' => $this->availableStock($tempHold),
+            'unsellable_stock' => (int) $this->unsellable_stock,
+            'is_active' => (bool) $this->is_active,
+            'version' => (int) $this->version,
+            'inventory_revision' => (int) ($this->inventory_revision ?? 1),
+            'updated_at' => $this->updated_at?->toIso8601String(),
+        ];
+    }
+
+    /**
      * Admin inventory summary: includes sellable_stock, reserved_stock, temp_reserved_stock, unsellable_stock, and nullable latest_cost_piece.
      *
      * @return array<string, mixed>

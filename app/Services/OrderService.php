@@ -1048,6 +1048,21 @@ class OrderService
         $summary = "Pesanan {$order->order_number} untuk {$order->customer_name_snapshot} senilai "
             .AppNotificationService::rupiah((string) $order->total_amount);
 
+        // Gudang: pesanan terkonfirmasi masuk checklist pengambilan
+        // barang. Tanpa nilai uang (gudang tidak melihat harga/modal).
+        $this->notifications->notifyWarehouseUsers(
+            storeId: (int) $order->store_id,
+            exceptUserId: (int) $actor->id,
+            type: 'warehouse_checklist.ready',
+            title: 'Pesanan siap dicek gudang',
+            body: "Pesanan {$order->order_number} untuk {$order->customer_name_snapshot} "
+                ."sudah terkonfirmasi oleh {$actor->name} dan masuk checklist gudang.",
+            targetType: 'order',
+            targetId: (int) $order->id,
+            targetPath: "/gudang/checklist/{$order->id}",
+            dedupeKey: "warehouse_checklist:{$order->id}:ready:confirmed",
+        );
+
         if ($actor->isSales()) {
             $this->notifications->notifyAdmins(
                 storeId: (int) $order->store_id,

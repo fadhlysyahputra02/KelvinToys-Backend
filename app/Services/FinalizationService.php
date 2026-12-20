@@ -13,6 +13,7 @@ use App\Models\SalePayment;
 use App\Models\StockMovement;
 use App\Models\StockReservation;
 use App\Models\User;
+use App\Models\WarehouseChecklist;
 use App\Support\InventoryBroadcaster;
 use App\Support\ProductNameMatcher;
 use Brick\Math\BigDecimal;
@@ -457,6 +458,28 @@ class FinalizationService
             dedupeKey: "order:{$order->id}:finalized",
             storeId: (int) $order->store_id,
         );
+
+        // Gudang: pembayaran terkonfirmasi/final. Dilewati bila checklist
+        // sudah selesai sejak tahap confirmed agar tidak jadi pekerjaan
+        // ganda. Tanpa nilai uang.
+        $checklistCompleted = WarehouseChecklist::withoutGlobalScopes()
+            ->where('order_id', $order->id)
+            ->where('status', WarehouseChecklist::STATUS_COMPLETED)
+            ->exists();
+        if (! $checklistCompleted) {
+            $this->notifications->notifyWarehouseUsers(
+                storeId: (int) $order->store_id,
+                exceptUserId: (int) $actor->id,
+                type: 'warehouse_checklist.ready',
+                title: 'Pesanan lunas, siap dicek gudang',
+                body: "Pesanan {$order->order_number} untuk {$order->customer_name_snapshot} "
+                    ."sudah final/lunas ({$sale->sale_number}) dan menunggu checklist gudang.",
+                targetType: 'order',
+                targetId: (int) $order->id,
+                targetPath: "/gudang/checklist/{$order->id}",
+                dedupeKey: "warehouse_checklist:{$order->id}:ready:finalized",
+            );
+        }
 
         foreach ($stockTransitions as [$product, $before, $after]) {
             $threshold = AppNotificationService::LOW_STOCK_THRESHOLD;
