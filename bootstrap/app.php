@@ -30,6 +30,16 @@ return Application::configure(basePath: dirname(__DIR__))
     ->withMiddleware(function (Middleware $middleware): void {
         $middleware->statefulApi();
 
+        // API tidak punya halaman login web. Tanpa ini, request API
+        // dengan Accept non-JSON (mis. unduh template Excel dengan
+        // Accept: application/octet-stream) yang belum terauthentikasi
+        // melempar RouteNotFoundException "Route [login] not defined"
+        // (500) sebelum handler AuthenticationException sempat
+        // mengembalikan 401 JSON.
+        $middleware->redirectGuestsTo(
+            fn (Request $request): ?string => $request->is('api/*') ? null : '/login',
+        );
+
         $middleware->alias([
             'auth.session_valid' => EnsureValidAuthSession::class,
             'role' => EnsureRole::class,

@@ -163,9 +163,19 @@ class ProductImportTest extends TestCase
             (string) $response->headers->get('Content-Disposition'),
         );
 
+        // Body harus berisi bytes xlsx sungguhan (aplikasi web membaca
+        // bytes lewat XHR; body kosong membuat simpan file gagal).
+        $contents = $response->getContent();
+        $this->assertNotSame('', $contents);
+        $this->assertStringStartsWith('PK', $contents);
+        $this->assertSame(
+            (string) strlen($contents),
+            (string) $response->headers->get('Content-Length'),
+        );
+
         $path = tempnam(sys_get_temp_dir(), 'kelvin-template-').'.xlsx';
         $this->tempFiles[] = $path;
-        copy($response->baseResponse->getFile()->getPathname(), $path);
+        file_put_contents($path, $contents);
 
         $zip = new ZipArchive;
         $this->assertTrue($zip->open($path));
@@ -186,6 +196,32 @@ class ProductImportTest extends TestCase
         $preview->assertJsonPath('data.summary.failed', 0);
         $preview->assertJsonPath('data.rows.0.item_code', 'CONTOH-001');
         $preview->assertJsonPath('data.rows.0.row', 3);
+    }
+
+    public function test_template_with_octet_stream_accept_like_web_app(): void
+    {
+        // Aplikasi web mengunduh template dengan
+        // Accept: application/octet-stream dan responseType bytes.
+        $this->as($this->tokenA)
+            ->withHeader('Accept', 'application/octet-stream')
+            ->get('/api/v1/admin/products/import/template')
+            ->assertOk()
+            ->assertHeader(
+                'Content-Type',
+                'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            );
+    }
+
+    public function test_template_unauthenticated_with_octet_stream_accept_returns_401_json_not_500(): void
+    {
+        // Regresi: Accept non-JSON + belum login dulu melempar
+        // RouteNotFoundException "Route [login] not defined" (500)
+        // karena middleware auth mencoba redirect ke halaman login web
+        // yang tidak ada.
+        $this->withHeader('Accept', 'application/octet-stream')
+            ->get('/api/v1/admin/products/import/template')
+            ->assertStatus(401)
+            ->assertJsonPath('error.code', 'UNAUTHENTICATED');
     }
 
     public function test_import_creates_products_with_initial_stock_cost_and_history(): void
