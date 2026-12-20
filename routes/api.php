@@ -13,6 +13,7 @@ use App\Http\Controllers\Api\V1\Admin\ProductImportController;
 use App\Http\Controllers\Api\V1\Admin\SalesController;
 use App\Http\Controllers\Api\V1\Admin\StockOperationController;
 use App\Http\Controllers\Api\V1\Admin\UnifiedProductController;
+use App\Http\Controllers\Api\V1\Admin\WarehouseUserController;
 use App\Http\Controllers\Api\V1\AuthController;
 use App\Http\Controllers\Api\V1\CustomerController;
 use App\Http\Controllers\Api\V1\DraftHoldController;
@@ -25,6 +26,8 @@ use App\Http\Controllers\Api\V1\ProductController;
 use App\Http\Controllers\Api\V1\RecoveryController;
 use App\Http\Controllers\Api\V1\ReturnController;
 use App\Http\Controllers\Api\V1\SaleController;
+use App\Http\Controllers\Api\V1\Warehouse\WarehouseChecklistController;
+use App\Http\Controllers\Api\V1\Warehouse\WarehouseProductController;
 use App\Models\User;
 use Illuminate\Support\Facades\Route;
 
@@ -49,7 +52,7 @@ Route::prefix('v1')->group(function (): void {
     });
 
     Route::prefix('products')
-        ->middleware(['auth:sanctum', 'auth.session_valid'])
+        ->middleware(['auth:sanctum', 'auth.session_valid', 'role:'.User::ROLE_ADMINISTRATOR.','.User::ROLE_SALES])
         ->group(function (): void {
             Route::get('/', [ProductController::class, 'index']);
             Route::get('/{id}', [ProductController::class, 'show'])->whereNumber('id');
@@ -73,7 +76,7 @@ Route::prefix('v1')->group(function (): void {
         });
 
     Route::prefix('inventory')
-        ->middleware(['auth:sanctum', 'auth.session_valid'])
+        ->middleware(['auth:sanctum', 'auth.session_valid', 'role:'.User::ROLE_ADMINISTRATOR.','.User::ROLE_SALES])
         ->group(function (): void {
             Route::get('/products', [InventoryController::class, 'index']);
             Route::get('/products/{id}', [InventoryController::class, 'show'])->whereNumber('id');
@@ -100,7 +103,7 @@ Route::prefix('v1')->group(function (): void {
         });
 
     Route::prefix('orders')
-        ->middleware(['auth:sanctum', 'auth.session_valid'])
+        ->middleware(['auth:sanctum', 'auth.session_valid', 'role:'.User::ROLE_ADMINISTRATOR.','.User::ROLE_SALES])
         ->group(function (): void {
             Route::get('/', [OrderController::class, 'index']);
             Route::post('/', [OrderController::class, 'store']);
@@ -154,28 +157,28 @@ Route::prefix('v1')->group(function (): void {
         });
 
     Route::prefix('returns')
-        ->middleware(['auth:sanctum', 'auth.session_valid'])
+        ->middleware(['auth:sanctum', 'auth.session_valid', 'role:'.User::ROLE_ADMINISTRATOR.','.User::ROLE_SALES])
         ->group(function (): void {
             Route::get('/', [ReturnController::class, 'index']);
             Route::get('/{id}', [ReturnController::class, 'show'])->whereNumber('id');
         });
 
     Route::prefix('sales')
-        ->middleware(['auth:sanctum', 'auth.session_valid'])
+        ->middleware(['auth:sanctum', 'auth.session_valid', 'role:'.User::ROLE_ADMINISTRATOR.','.User::ROLE_SALES])
         ->group(function (): void {
             Route::get('/', [SaleController::class, 'index']);
             Route::get('/{id}', [SaleController::class, 'show'])->whereNumber('id');
         });
 
     Route::prefix('customers')
-        ->middleware(['auth:sanctum', 'auth.session_valid'])
+        ->middleware(['auth:sanctum', 'auth.session_valid', 'role:'.User::ROLE_ADMINISTRATOR.','.User::ROLE_SALES])
         ->group(function (): void {
             Route::get('/', [CustomerController::class, 'index']);
             Route::get('/{id}', [CustomerController::class, 'show'])->whereNumber('id');
         });
 
     Route::prefix('recovery')
-        ->middleware(['auth:sanctum', 'auth.session_valid', 'throttle:recovery-lookup'])
+        ->middleware(['auth:sanctum', 'auth.session_valid', 'role:'.User::ROLE_ADMINISTRATOR.','.User::ROLE_SALES, 'throttle:recovery-lookup'])
         ->group(function (): void {
             Route::get('/operations', [RecoveryController::class, 'showOperation']);
         });
@@ -207,5 +210,42 @@ Route::prefix('v1')->group(function (): void {
             Route::get('/unread-count', [NotificationController::class, 'unreadCount']);
             Route::post('/read-all', [NotificationController::class, 'readAll']);
             Route::post('/{id}/read', [NotificationController::class, 'read'])->whereNumber('id');
+        });
+
+    // Akun gudang dikelola admin toko yang sama (pola akun sales).
+    Route::prefix('admin/warehouse-users')
+        ->middleware(['auth:sanctum', 'auth.session_valid', 'role:'.User::ROLE_ADMINISTRATOR, 'throttle:admin-sensitive'])
+        ->group(function (): void {
+            Route::get('/', [WarehouseUserController::class, 'index']);
+            Route::post('/', [WarehouseUserController::class, 'store']);
+            Route::patch('/{id}', [WarehouseUserController::class, 'update'])->whereNumber('id');
+            Route::patch('/{id}/status', [WarehouseUserController::class, 'updateStatus'])->whereNumber('id');
+            Route::post('/{id}/reset-password', [WarehouseUserController::class, 'resetPassword'])->whereNumber('id');
+            Route::delete('/{id}', [WarehouseUserController::class, 'destroy'])->whereNumber('id');
+        });
+
+    // Barang gudang: lihat qty + sesuaikan qty saja (tanpa harga/modal).
+    Route::prefix('warehouse/products')
+        ->middleware(['auth:sanctum', 'auth.session_valid', 'role:'.User::ROLE_WAREHOUSE, 'throttle:warehouse-actions'])
+        ->group(function (): void {
+            Route::get('/', [WarehouseProductController::class, 'index']);
+            Route::get('/{id}', [WarehouseProductController::class, 'show'])->whereNumber('id');
+            Route::post('/{id}/adjust-qty', [WarehouseProductController::class, 'adjustQty'])->whereNumber('id');
+        });
+
+    // Checklist gudang: daftar/detail untuk gudang + admin (pantau),
+    // mutasi centang/selesai/buka lagi khusus gudang.
+    Route::prefix('warehouse/checklists')
+        ->middleware(['auth:sanctum', 'auth.session_valid', 'role:'.User::ROLE_WAREHOUSE.','.User::ROLE_ADMINISTRATOR])
+        ->group(function (): void {
+            Route::get('/', [WarehouseChecklistController::class, 'index']);
+            Route::get('/{orderId}', [WarehouseChecklistController::class, 'show'])->whereNumber('orderId');
+
+            Route::middleware(['role:'.User::ROLE_WAREHOUSE, 'throttle:warehouse-actions'])->group(function (): void {
+                Route::patch('/{orderId}/items/{itemId}', [WarehouseChecklistController::class, 'updateItem'])
+                    ->whereNumber(['orderId', 'itemId']);
+                Route::post('/{orderId}/complete', [WarehouseChecklistController::class, 'complete'])->whereNumber('orderId');
+                Route::post('/{orderId}/reopen', [WarehouseChecklistController::class, 'reopen'])->whereNumber('orderId');
+            });
         });
 });

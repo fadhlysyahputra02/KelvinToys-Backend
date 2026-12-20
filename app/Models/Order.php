@@ -92,6 +92,11 @@ class Order extends Model
         return $this->hasOne(Sale::class);
     }
 
+    public function warehouseChecklist(): HasOne
+    {
+        return $this->hasOne(WarehouseChecklist::class);
+    }
+
     /**
      * @return array<string, mixed>
      */

@@ -108,17 +108,61 @@ class AppNotificationService
         ?string $targetPath = null,
         ?string $dedupeKey = null,
     ): Collection {
-        $admins = User::query()
+        return $this->notifyRole(
+            User::ROLE_ADMINISTRATOR, $storeId, $exceptUserId, $type, $title, $body,
+            $targetType, $targetId, $targetPath, $dedupeKey,
+        );
+    }
+
+    /**
+     * Notifikasi untuk semua pengguna gudang aktif satu toko, kecuali
+     * pelaku ($exceptUserId).
+     *
+     * @return Collection<int, AppNotification>
+     */
+    public function notifyWarehouseUsers(
+        int $storeId,
+        ?int $exceptUserId,
+        string $type,
+        string $title,
+        string $body,
+        ?string $targetType = null,
+        ?int $targetId = null,
+        ?string $targetPath = null,
+        ?string $dedupeKey = null,
+    ): Collection {
+        return $this->notifyRole(
+            User::ROLE_WAREHOUSE, $storeId, $exceptUserId, $type, $title, $body,
+            $targetType, $targetId, $targetPath, $dedupeKey,
+        );
+    }
+
+    /**
+     * @return Collection<int, AppNotification>
+     */
+    private function notifyRole(
+        string $role,
+        int $storeId,
+        ?int $exceptUserId,
+        string $type,
+        string $title,
+        string $body,
+        ?string $targetType,
+        ?int $targetId,
+        ?string $targetPath,
+        ?string $dedupeKey,
+    ): Collection {
+        $recipients = User::query()
             ->where('store_id', $storeId)
-            ->where('role', User::ROLE_ADMINISTRATOR)
+            ->where('role', $role)
             ->where('is_active', true)
             ->when($exceptUserId !== null, fn ($query) => $query->where('id', '!=', $exceptUserId))
             ->orderBy('id')
             ->get();
 
-        return $admins
-            ->map(fn (User $admin): ?AppNotification => $this->notifyUser(
-                $admin, $type, $title, $body, $targetType, $targetId, $targetPath, $dedupeKey, $storeId,
+        return $recipients
+            ->map(fn (User $recipient): ?AppNotification => $this->notifyUser(
+                $recipient, $type, $title, $body, $targetType, $targetId, $targetPath, $dedupeKey, $storeId,
             ))
             ->filter()
             ->values();

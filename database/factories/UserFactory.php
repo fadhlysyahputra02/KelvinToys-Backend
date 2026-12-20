@@ -52,6 +52,13 @@ class UserFactory extends Factory
         ]);
     }
 
+    public function warehouse(): static
+    {
+        return $this->state(fn (array $attributes) => [
+            'role' => User::ROLE_WAREHOUSE,
+        ]);
+    }
+
     public function inStore(Store $store): static
     {
         return $this->state(fn (array $attributes) => [
