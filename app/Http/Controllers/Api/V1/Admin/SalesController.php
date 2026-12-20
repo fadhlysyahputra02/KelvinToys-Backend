@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Models\AuditLog;
 use App\Models\User;
 use App\Services\AppNotificationService;
+use App\Services\SalesLoginLockService;
 use App\Support\ApiResponse;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -52,6 +53,7 @@ class SalesController extends Controller
 
     public function __construct(
         private readonly AppNotificationService $notifications,
+        private readonly SalesLoginLockService $loginLock,
     ) {}
 
     public function index(Request $request): JsonResponse
@@ -222,7 +224,8 @@ class SalesController extends Controller
             $user->save();
 
             if (! $newStatus) {
-                $user->tokens()->delete();
+                // Cabut token + sesi web agar kunci login sales lepas.
+                $this->loginLock->revokeAllSessions($user);
             }
 
             AuditLog::query()->create([
@@ -280,7 +283,10 @@ class SalesController extends Controller
             $user->auth_version = ((int) $user->auth_version) + 1;
             $user->save();
 
-            $user->tokens()->delete();
+            // Cabut token + sesi web agar kunci login sales lepas dan
+            // sales bisa login lagi dengan password baru di perangkat
+            // mana pun.
+            $this->loginLock->revokeAllSessions($user);
 
             AuditLog::query()->create([
                 'actor_id' => $actor->id,
@@ -337,8 +343,7 @@ class SalesController extends Controller
             $hasHistory = $this->hasHistory((int) $user->id);
 
             // Cabut seluruh sesi pada kedua jalur.
-            $user->tokens()->delete();
-            DB::table('sessions')->where('user_id', $user->id)->delete();
+            $this->loginLock->revokeAllSessions($user);
 
             if ($hasHistory) {
                 $user->is_active = false;

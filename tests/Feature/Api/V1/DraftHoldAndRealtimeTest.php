@@ -233,7 +233,21 @@ class DraftHoldAndRealtimeTest extends TestCase
         $this->assertSame(2, Order::query()->findOrFail($orderId)->version);
         $this->assertSame(2, Order::query()->findOrFail($orderId)->hold_revision);
 
-        // Old replaced session CANNOT heartbeat
+        // Login kedua ditolak selama sesi pertama aktif; setelah
+        // logout, sesi lama tidak bisa heartbeat dan login baru bisa.
+        // (Header Authorization perangkat pertama dibersihkan agar
+        // login ini benar-benar dari perangkat lain.)
+        $this->app['auth']->forgetGuards();
+        $this->defaultHeaders = [];
+        $this->postJson('/api/v1/auth/mobile/login', [
+            'username' => 'sales_hb',
+            'password' => 'SecretPass123!',
+        ])->assertStatus(409)
+            ->assertJsonPath('error.code', 'SALES_ALREADY_LOGGED_IN');
+
+        $this->app['auth']->forgetGuards();
+        $this->withToken($token1)->postJson('/api/v1/auth/logout')->assertOk();
+
         $this->app['auth']->forgetGuards();
         $login2 = $this->postJson('/api/v1/auth/mobile/login', [
             'username' => 'sales_hb',

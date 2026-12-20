@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Models\AuditLog;
 use App\Models\PersonalAccessToken;
 use App\Models\User;
+use App\Services\SalesLoginLockService;
 use App\Support\ApiResponse;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -16,6 +17,10 @@ use Illuminate\Validation\ValidationException;
 
 class AuthController extends Controller
 {
+    public function __construct(
+        private readonly SalesLoginLockService $loginLock,
+    ) {}
+
     public function webLogin(Request $request): JsonResponse
     {
         $validated = $request->validate([
@@ -23,25 +28,50 @@ class AuthController extends Controller
             'password' => ['required', 'string'],
         ]);
 
-        $user = $this->authenticateAndRotateSalesSession(
-            $validated['username'],
-            $validated['password'],
-        );
+        // Browser yang sama yang sudah login sebagai user ini boleh
+        // login ulang; sesi browser itu sendiri tidak dihitung kunci.
+        $currentSessionId = $request->hasSession() ? $request->session()->getId() : null;
+        $currentWebUserId = Auth::guard('web')->id();
 
-        if ($user === null) {
-            return ApiResponse::error(
-                'INVALID_CREDENTIALS',
-                'Username atau password tidak valid.',
-                401,
-            );
+        $result = DB::transaction(function () use ($validated, $request, $currentSessionId, $currentWebUserId): array {
+            $user = User::query()
+                ->where('username', $validated['username'])
+                ->lockForUpdate()
+                ->first();
+
+            if ($user === null || ! Hash::check($validated['password'], $user->password) || ! $user->is_active) {
+                return ['status' => 'invalid'];
+            }
+
+            if ($user->isSales() && $this->loginLock->hasActiveSession(
+                $user,
+                exceptSessionId: $currentWebUserId === $user->id ? $currentSessionId : null,
+            )) {
+                return ['status' => 'already_logged_in'];
+            }
+
+            Auth::guard('web')->login($user);
+            $request->session()->regenerate(true);
+            $request->session()->put('auth_version', (int) $user->auth_version);
+            // Tulis baris sessions sekarang, masih di dalam transaksi
+            // yang mengunci baris user, agar login bersamaan di
+            // perangkat lain melihat sesi ini dan ditolak (bukan
+            // sama-sama lolos karena baris sesi belum tersimpan).
+            $request->session()->save();
+
+            return ['status' => 'ok', 'user' => $user];
+        });
+
+        if ($result['status'] === 'invalid') {
+            return $this->invalidCredentials();
         }
 
-        Auth::guard('web')->login($user);
-        $request->session()->regenerate();
-        $request->session()->put('auth_version', (int) $user->auth_version);
+        if ($result['status'] === 'already_logged_in') {
+            return $this->salesAlreadyLoggedIn();
+        }
 
         return ApiResponse::success([
-            'user' => $user->toApiArray(),
+            'user' => $result['user']->toApiArray(),
         ]);
     }
 
@@ -55,20 +85,35 @@ class AuthController extends Controller
 
         $deviceName = trim((string) ($validated['device_name'] ?? '')) ?: 'android-device';
 
-        $result = DB::transaction(function () use ($validated, $deviceName): ?array {
+        // Aplikasi yang sama yang masih memegang token valid boleh
+        // login ulang (token lama dirotasi); token itu sendiri tidak
+        // dihitung kunci. Tanpa token tersebut, sesi aktif apa pun
+        // (token perangkat lain atau sesi web) mengunci login ini.
+        $presentedToken = $this->presentedBearerToken($request);
+
+        $result = DB::transaction(function () use ($validated, $deviceName, $presentedToken): array {
             $user = User::query()
                 ->where('username', $validated['username'])
                 ->lockForUpdate()
                 ->first();
 
             if ($user === null || ! Hash::check($validated['password'], $user->password) || ! $user->is_active) {
-                return null;
+                return ['status' => 'invalid'];
             }
 
-            if ($user->isSales()) {
-                $user->increment('auth_version');
-                $user->refresh();
-                $user->tokens()->delete();
+            $ownTokenId = $presentedToken !== null
+                && (int) $presentedToken->tokenable_id === (int) $user->id
+                && (int) $presentedToken->auth_version === (int) $user->auth_version
+                && ! $this->loginLock->tokenIsExpired($presentedToken)
+                    ? (int) $presentedToken->id
+                    : null;
+
+            if ($user->isSales() && $this->loginLock->hasActiveSession($user, exceptTokenId: $ownTokenId)) {
+                return ['status' => 'already_logged_in'];
+            }
+
+            if ($ownTokenId !== null) {
+                PersonalAccessToken::query()->whereKey($ownTokenId)->delete();
             }
 
             $expirationMinutes = max(1, (int) config('sanctum.expiration', 1440));
@@ -85,6 +130,7 @@ class AuthController extends Controller
             ])->save();
 
             return [
+                'status' => 'ok',
                 'token' => $newToken->plainTextToken,
                 'token_type' => 'Bearer',
                 'expires_at' => $expiresAt->toIso8601String(),
@@ -92,13 +138,15 @@ class AuthController extends Controller
             ];
         });
 
-        if ($result === null) {
-            return ApiResponse::error(
-                'INVALID_CREDENTIALS',
-                'Username atau password tidak valid.',
-                401,
-            );
+        if ($result['status'] === 'invalid') {
+            return $this->invalidCredentials();
         }
+
+        if ($result['status'] === 'already_logged_in') {
+            return $this->salesAlreadyLoggedIn();
+        }
+
+        unset($result['status']);
 
         return ApiResponse::success($result);
     }
@@ -173,6 +221,15 @@ class AuthController extends Controller
                     ->update(['auth_version' => (int) $user->auth_version]);
             }
 
+            // Revoke web sessions on other browsers; keep the current
+            // one (its ID rotates below, after this transaction).
+            $this->loginLock->revokeOtherWebSessions(
+                $user,
+                $currentTokenId === null && $request->hasSession()
+                    ? $request->session()->getId()
+                    : null,
+            );
+
             AuditLog::query()->create([
                 'actor_id' => $user->id,
                 'target_id' => $user->id,
@@ -195,7 +252,7 @@ class AuthController extends Controller
             // Sanctum's AuthenticateSession middleware would treat the
             // changed password as a revoked session on the next request.
             Auth::guard('web')->setUser($updatedUser);
-            $request->session()->regenerate();
+            $request->session()->regenerate(true);
             $request->session()->put('auth_version', (int) $updatedUser->auth_version);
 
             $passwordHash = $updatedUser->getAuthPassword();
@@ -222,13 +279,22 @@ class AuthController extends Controller
         $token = $user->currentAccessToken();
 
         if ($token instanceof PersonalAccessToken) {
+            // Menghapus token membebaskan kunci login sales.
             $token->delete();
         } else {
+            $sessionId = $request->hasSession() ? $request->session()->getId() : null;
+
             Auth::guard('web')->logout();
 
             if ($request->hasSession()) {
                 $request->session()->invalidate();
                 $request->session()->regenerateToken();
+            }
+
+            // Pastikan baris sesi lama benar-benar hilang agar kunci
+            // login sales bebas, apa pun driver sesinya.
+            if ($sessionId !== null) {
+                DB::table('sessions')->where('id', $sessionId)->delete();
             }
         }
 
@@ -237,25 +303,33 @@ class AuthController extends Controller
         ]);
     }
 
-    private function authenticateAndRotateSalesSession(string $username, string $password): ?User
+    private function presentedBearerToken(Request $request): ?PersonalAccessToken
     {
-        return DB::transaction(function () use ($username, $password): ?User {
-            $user = User::query()
-                ->where('username', $username)
-                ->lockForUpdate()
-                ->first();
+        $bearer = $request->bearerToken();
+        if ($bearer === null || $bearer === '') {
+            return null;
+        }
 
-            if ($user === null || ! Hash::check($password, $user->password) || ! $user->is_active) {
-                return null;
-            }
+        $token = PersonalAccessToken::findToken($bearer);
 
-            if ($user->isSales()) {
-                $user->increment('auth_version');
-                $user->refresh();
-                $user->tokens()->delete();
-            }
+        return $token instanceof PersonalAccessToken ? $token : null;
+    }
 
-            return $user;
-        });
+    private function invalidCredentials(): JsonResponse
+    {
+        return ApiResponse::error(
+            'INVALID_CREDENTIALS',
+            'Username atau password tidak valid.',
+            401,
+        );
+    }
+
+    private function salesAlreadyLoggedIn(): JsonResponse
+    {
+        return ApiResponse::error(
+            'SALES_ALREADY_LOGGED_IN',
+            'Akun sales ini sedang login di perangkat lain. Logout dulu dari perangkat tersebut, lalu coba lagi.',
+            409,
+        );
     }
 }

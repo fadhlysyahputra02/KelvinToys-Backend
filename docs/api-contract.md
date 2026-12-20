@@ -58,7 +58,8 @@ Untuk `VALIDATION_ERROR`, objek `error` juga menyertakan `details` berisi daftar
 | `422` | `VALIDATION_ERROR` | Payload request tidak valid (mis. field wajib kosong, `username` sudah dipakai). |
 | `401` | `INVALID_CREDENTIALS` | `username` tidak ditemukan, password salah, atau akun nonaktif saat login (sengaja disamakan agar tidak membocorkan status akun). |
 | `401` | `UNAUTHENTICATED` | Tidak ada sesi/token valid, atau token mobile sudah dicabut/kedaluwarsa. |
-| `401` | `SESSION_REPLACED` | Sesi Web atau token mobile digantikan oleh login baru (`sales`), reset password, atau penonaktifan akun. |
+| `401` | `SESSION_REPLACED` | Sesi Web atau token mobile dicabut (reset/ganti password atau penonaktifan akun; `auth_version` tidak lagi cocok). |
+| `409` | `SALES_ALREADY_LOGGED_IN` | Akun `sales` masih login di perangkat lain (token mobile aktif atau sesi Web aktif); login baru ditolak sampai perangkat utama logout atau sesinya kedaluwarsa. Administrator tidak dibatasi. |
 | `401` | `ACCOUNT_DISABLED` | Akun dinonaktifkan saat sesi sebelumnya sudah terautentikasi. |
 | `403` | `FORBIDDEN` | Role pengguna tidak diizinkan (mis. `sales` mengakses endpoint `/api/v1/admin/*`). |
 | `404` | `NOT_FOUND` | Resource tidak ditemukan (mis. ID sales tidak ada atau target bukan akun `sales`). |
@@ -89,7 +90,7 @@ Menginisialisasi cookie sesi dan `XSRF-TOKEN` untuk klien Web sebelum melakukan 
 - **Respons:** `204 No Content` dengan header `Set-Cookie`.
 
 ### `POST /api/v1/auth/web/login`
-Login Web stateful menggunakan session cookie (`HttpOnly`). **Tidak** mengembalikan bearer token.
+Login Web stateful menggunakan session cookie (`HttpOnly`). **Tidak** mengembalikan bearer token. Untuk `sales`, login ditolak `409 SALES_ALREADY_LOGGED_IN` bila masih ada sesi aktif di perangkat lain (token mobile belum kedaluwarsa atau sesi Web dalam `SESSION_LIFETIME`); browser yang sama boleh login ulang.
 - **Auth:** Publik (Web, membutuhkan `X-XSRF-TOKEN` dari `/sanctum/csrf-cookie`).
 - **Rate Limit:** `5` percobaan/menit per `username + IP`.
 - **Request Body:**
@@ -118,7 +119,7 @@ Login Web stateful menggunakan session cookie (`HttpOnly`). **Tidak** mengembali
   ```
 
 ### `POST /api/v1/auth/mobile/login`
-Login Android menggunakan bearer token Sanctum.
+Login Android menggunakan bearer token Sanctum. Untuk `sales`, login ditolak `409 SALES_ALREADY_LOGGED_IN` bila masih ada sesi aktif di perangkat lain; aplikasi yang sama yang membawa token aktifnya (`Authorization: Bearer ...`) boleh login ulang dan tokennya dirotasi.
 - **Auth:** Publik.
 - **Rate Limit:** `5` percobaan/menit per `username + IP`.
 - **Request Body:**
@@ -173,7 +174,7 @@ Mengambil profil pengguna yang sedang login. Memvalidasi `is_active` dan `auth_v
   ```
 
 ### `POST /api/v1/auth/logout`
-Mengakhiri sesi/token saat ini saja (pada `administrator`, sesi lain tetap aktif; pada `sales`, sesi lama yang sudah digantikan mendapat `401 SESSION_REPLACED` dan tidak mencabut sesi terbaru).
+Mengakhiri sesi/token saat ini saja (pada `administrator`, sesi lain tetap aktif; pada `sales`, logout membebaskan kunci satu perangkat sehingga perangkat lain bisa login). Sesi basi yang sudah dicabut mendapat `401 SESSION_REPLACED` dan tidak mencabut sesi aktif.
 - **Auth:** Protected (`auth:sanctum` + validasi sesi; untuk Web membutuhkan `X-XSRF-TOKEN`).
 - **Respons (`200 OK`):**
   ```json

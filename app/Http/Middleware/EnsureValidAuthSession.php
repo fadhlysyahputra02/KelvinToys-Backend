@@ -46,7 +46,7 @@ class EnsureValidAuthSession
 
             return ApiResponse::error(
                 'SESSION_REPLACED',
-                'Akun ini digunakan untuk masuk di perangkat lain.',
+                'Sesi Anda telah dicabut. Silakan masuk kembali.',
                 401,
             );
         }

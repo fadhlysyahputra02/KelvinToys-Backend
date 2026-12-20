@@ -25,8 +25,13 @@ use Throwable;
  */
 class AppNotificationService
 {
-    /** Ambang stok sellable (pcs) untuk peringatan stok menipis. */
-    public const LOW_STOCK_THRESHOLD = 5;
+    /**
+     * Ambang stok sellable (pcs) untuk peringatan stok menipis:
+     * stok dianggap menipis bila di bawah 12 pcs (<= 11). Notifikasi
+     * hanya pada transisi melewati ambang ini (12 -> 11 memicu,
+     * 11 -> 10 tidak; naik lagi ke >= 12 lalu turun lagi memicu lagi).
+     */
+    public const LOW_STOCK_THRESHOLD = 11;
 
     /**
      * Notifikasi untuk satu pengguna. Mengembalikan baris notifikasi
