@@ -10,8 +10,9 @@ use App\Services\ProductImportTemplateService;
 use App\Support\ApiResponse;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Http\Response;
 use Illuminate\Validation\Rule;
-use Symfony\Component\HttpFoundation\BinaryFileResponse;
+use RuntimeException;
 
 class ProductImportController extends Controller
 {
@@ -23,16 +24,34 @@ class ProductImportController extends Controller
     /**
      * Unduh template Excel import barang.
      */
-    public function template(): BinaryFileResponse
+    public function template(): Response
     {
         $path = tempnam(sys_get_temp_dir(), 'kelvin-template-');
-        $this->templateService->writeTo($path);
+        if ($path === false) {
+            throw new RuntimeException('Gagal membuat file sementara template import.');
+        }
 
-        return response()
-            ->download($path, ProductImportTemplateService::FILE_NAME, [
-                'Content-Type' => 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-            ])
-            ->deleteFileAfterSend(true);
+        try {
+            $this->templateService->writeTo($path);
+            $contents = file_get_contents($path);
+        } finally {
+            @unlink($path);
+        }
+
+        if ($contents === false || $contents === '') {
+            throw new RuntimeException('Template import yang dihasilkan kosong.');
+        }
+
+        // Kembalikan isi file sebagai body respons biasa dengan
+        // Content-Length eksplisit, bukan BinaryFileResponse
+        // deleteFileAfterSend: aplikasi web membaca bytes lewat XHR,
+        // dan body kosong membuat penyimpanan file di browser gagal.
+        // Template hanya beberapa KB, aman dimuat ke memori.
+        return response($contents, 200, [
+            'Content-Type' => 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            'Content-Disposition' => 'attachment; filename="'.ProductImportTemplateService::FILE_NAME.'"',
+            'Content-Length' => (string) strlen($contents),
+        ]);
     }
 
     /**
