@@ -1,156 +1,89 @@
-# Kelvin Toys — Backend API (Tahap 1: Fondasi)
+# Kelvin Toys — Backend API (Laravel)
 
-Backend REST API untuk aplikasi kasir dan persediaan toko mainan **Kelvin Toys**.
-Frontend terpisah menggunakan **Flutter Android** dan **Flutter Web**.
+![Laravel](https://img.shields.io/badge/Laravel-13-FF2D20?logo=laravel&logoColor=white)
+![PHP](https://img.shields.io/badge/PHP-%5E8.3-777BB4?logo=php&logoColor=white)
+![MySQL](https://img.shields.io/badge/Database-MySQL-4479A1?logo=mysql&logoColor=white)
+![Reverb](https://img.shields.io/badge/Realtime-Laravel%20Reverb-FF2D20)
 
-## Versi Environment (Tahap 1)
+Backend REST API untuk **Kelvin Toys**, sistem kasir dan manajemen stok toko mainan. API ini melayani frontend Flutter Android & Web di repository terpisah: [KelvinToys-Frontend](https://github.com/fadhlysyahputra02/KelvinToys-Frontend).
 
-| Komponen | Versi |
-| --- | --- |
-| PHP | 8.4.13 |
-| Composer | 2.8.12 |
-| Laravel Installer / Skeleton (`laravel/laravel`) | v13.10.1 |
-| Laravel Framework (`laravel/framework`) | v13.30.1 |
-| PHPUnit | 12.5.34 |
-| MySQL Client | 9.6.0 (Homebrew, macOS) |
-| MySQL Server | 9.6.0 (aktif pada `127.0.0.1:3306`) |
+Sistemnya **multi-toko dalam satu database**: setiap admin adalah toko terpisah (`store_id`), data barang, stok, customer, pesanan, dan penjualan tiap toko terisolasi, dan toko baru dibuat lewat perintah CLI khusus.
 
-## Setup Lokal (macOS)
+## Modul & Fitur API
 
-1. Salin file konfigurasi contoh jika `.env` belum ada:
-   ```bash
-   cp .env.example .env
-   ```
-2. Pasang dependency PHP:
-   ```bash
-   composer install
-   ```
-3. Generate application key:
-   ```bash
-   php artisan key:generate
-   ```
-4. Sesuaikan variabel environment pada `.env` (jangan pernah commit `.env` ke Git).
+Semua endpoint berada di prefix `/api/v1`, dilindungi autentikasi Laravel Sanctum, validasi sesi aktif, dan middleware peran (`administrator`, `sales`, `warehouse`). Endpoint admin sensitif dilengkapi rate limiting.
 
-## Konfigurasi Database MySQL
+- **Autentikasi & sesi** — login/logout, ganti password (mencabut sesi lain), akun sales hanya bisa login di satu perangkat (login di perangkat lain ditolak dengan pesan khusus).
+- **Multi-toko** — isolasi data per `store_id`; pembuatan toko + admin pertamanya lewat CLI `app:create-store`.
+- **Barang & stok** — CRUD barang dengan modal dan harga per pcs, riwayat perubahan modal, stok tersedia/terpesan/tidak layak jual, penerimaan stok, pergerakan stok, operasi stok (penyesuaian beralasan tercatat di audit log), soft delete barang.
+- **Impor Excel** — impor barang massal dari file Excel dengan pencatatan batch impor.
+- **Customer** — master customer per toko; perintah terjadwal menonaktifkan customer yang lebih dari 15 hari tanpa transaksi terakhir.
+- **Pesanan & penjualan** — pesanan/booking sales, konfirmasi dan finalisasi admin menjadi penjualan, pembayaran, invoice, riwayat transaksi, reservasi/hold stok dengan pelepasan otomatis saat kedaluwarsa.
+- **Retur** — retur penjualan dengan pemeriksaan barang, pengembalian dana, dan bukti retur.
+- **Gudang** — akses stok qty-only untuk role gudang, penyesuaian stok beralasan + audit + notifikasi ke admin, checklist per item pesanan terkonfirmasi/final.
+- **Notifikasi realtime** — notifikasi pesanan, stok menipis (di bawah 12 pcs), dan aktivitas gudang disiarkan via Laravel Reverb (WebSocket) dan tersimpan sebagai daftar notifikasi.
+- **Laporan** — laporan admin atas penjualan dan retur.
+- **Kelola user** — admin mengelola akun sales dan gudang (tambah, nonaktifkan, hapus).
+- **Audit & integritas** — audit log perubahan penting, idempotency key untuk operasi kritis, perintah audit invarian stok.
 
-Atur koneksi MySQL di `.env` menggunakan **user khusus aplikasi** (jangan gunakan `root` sebagai konfigurasi final aplikasi maupun production):
+## Teknologi
 
-```env
-DB_CONNECTION=mysql
-DB_HOST=127.0.0.1
-DB_PORT=3306
-DB_DATABASE=kelvin_toys
-DB_USERNAME=kelvin_toys_app
-DB_PASSWORD=
-```
+- **Laravel 13** (PHP ^8.3)
+- **MySQL** sebagai database utama
+- **Laravel Sanctum** untuk autentikasi API
+- **Laravel Reverb** untuk notifikasi realtime WebSocket
+- **OpenSpout** untuk impor Excel
 
-Contoh konfigurasi **production** wajib menggunakan user database khusus dengan hak akses terbatas hanya pada database production:
+## Menjalankan Secara Lokal
 
-```env
-APP_ENV=production
-APP_DEBUG=false
-DB_CONNECTION=mysql
-DB_HOST=127.0.0.1
-DB_PORT=3306
-DB_DATABASE=kelvin_toys_prod
-DB_USERNAME=kelvin_toys_prod_app
-DB_PASSWORD=<gunakan-password-kuat-di-server>
-```
-
-Pastikan service MySQL lokal berjalan, database `kelvin_toys` sudah dibuat, dan user aplikasi memiliki hak akses hanya pada database tersebut sebelum menjalankan migrasi pada tahap berikutnya.
-
-## Konfigurasi CORS & Realtime Lokal
-
-CORS dikonfigurasi di `config/cors.php` menggunakan daftar origin eksplisit dari environment variable `CORS_ALLOWED_ORIGINS` (dipisahkan koma), bukan wildcard `*`:
-
-```env
-CORS_ALLOWED_ORIGINS=http://localhost:3000
-CORS_SUPPORTS_CREDENTIALS=true
-SANCTUM_STATEFUL_DOMAINS=localhost,localhost:3000
-```
-
-Konfigurasi Reverb lokal menggunakan port `8081` (menghindari bentrok port `8080` yang umum dipakai phpMyAdmin) dan target IPv4 `127.0.0.1` untuk publish event dari Laravel:
-
-```env
-BROADCAST_CONNECTION=reverb
-REVERB_SERVER_HOST=0.0.0.0
-REVERB_SERVER_PORT=8081
-REVERB_HOST=127.0.0.1
-REVERB_PORT=8081
-REVERB_SCHEME=http
-```
-
-## Menjalankan Server Lokal (3 Terminal)
-
-Jalankan `php artisan config:clear` terlebih dahulu jika baru mengubah `.env`. Buka 3 terminal terpisah:
-
-1. **Terminal 1 — REST API (`8000`):**
-   - Untuk **Flutter Web** (`http://localhost:3000`) & **Android Emulator** (`http://10.0.2.2:8000`):
-     ```bash
-     php artisan serve --host=127.0.0.1 --port=8000
-     ```
-   - Jika juga menghubungkan **HP Android fisik** melalui Wi-Fi/LAN (`http://<IP-LAN-MAC>:8000`):
-     ```bash
-     php artisan serve --host=192.168.2.27 --port=8000
-     ```
-   *(Hindari `--host=localhost` di macOS karena sering hanya bind ke IPv6 `[::1]:8000` sehingga IPv4 `127.0.0.1` dan Android Emulator `10.0.2.2` gagal terhubung.)*
-
-2. **Terminal 2 — WebSocket Realtime / Laravel Reverb (`8081`):**
-   ```bash
-   php artisan reverb:start --host=192.168.2.27 --port=8081
-   ```
-
-3. **Terminal 3 — Scheduler Expiry Hold (`app:release-expired-holds` tiap menit):**
-   ```bash
-   php artisan schedule:work
-   ```
-
-Uji endpoint health:
+Prasyarat: PHP, Composer, dan MySQL terpasang.
 
 ```bash
-curl -s http://127.0.0.1:8000/api/v1/health
+composer install
+cp .env.example .env
+php artisan key:generate
+# atur koneksi database dan Reverb di .env sesuai environment lokalmu
+php artisan migrate
+php artisan serve
 ```
 
-### Referensi URL Klien Lokal
-- **Flutter Web:** API `http://localhost:8000/api/v1` · WebSocket `ws://localhost:8081`
-- **Android Emulator:** API `http://10.0.2.2:8000/api/v1` · WebSocket `ws://10.0.2.2:8081`
-- **Android Fisik (LAN):** API `http://<IP-LAN-MAC>:8000/api/v1` · WebSocket `ws://<IP-LAN-MAC>:8081`
-
-### CLI Operasional & Pemeliharaan
-- `php artisan app:create-admin` — membuat akun administrator awal secara interaktif.
-- `php artisan app:audit-inventory-invariants` — pemeriksaan read-only saldo stok, ledger, booking, retur, dan refund.
-- `php artisan app:release-expired-holds` — melepaskan hold draft yang kedaluwarsa secara manual.
-- `php artisan app:reset-operational-data --keep-customers` — dry-run reset data transaksi lokal (tambahkan `--execute --confirm-database=kelvin_toys` untuk eksekusi; lihat [Catatan CLI Reset](docs/cli-reset-operational-data.md)).
-
-## Menjalankan Pengujian
-
-1. **Pengujian default (SQLite `:memory:` via `phpunit.xml`):**
-   ```bash
-   php artisan test
-   ```
-2. **Pengujian terhadap MySQL testing terpisah (`kelvin_toys_test` via `phpunit.mysql.xml` & `.env.testing.mysql`):**
-   ```bash
-   php artisan config:clear
-   vendor/bin/phpunit -c phpunit.mysql.xml --display-skipped
-   ```
-   - `phpunit.xml` menggunakan SQLite `:memory:` sebagai default dan menimpa `DB_CONNECTION`/`DB_DATABASE` dari `.env`.
-   - `phpunit.mysql.xml` menetapkan `APP_ENV=testing.mysql` tanpa hardcode `DB_CONNECTION`/`DB_DATABASE` sehingga Laravel memuat `.env.testing.mysql`.
-   - `tests/TestCase.php` menerapkan *fail-fast guard*: pengujian akan langsung gagal jika `configurationIsCached()` aktif atau jika koneksi MySQL aktif tidak mengarah ke `kelvin_toys_test`.
-
-Atau khusus feature test health:
+Untuk notifikasi realtime, jalankan juga server Reverb:
 
 ```bash
-php artisan test tests/Feature/Api/V1/HealthTest.php
+php artisan reverb:start
 ```
 
-> Catatan Penting Pengujian:
-> - Endpoint `GET /api/v1/health` **tidak memeriksa kesiapan database**.
-> - Test SQLite melewati test concurrency/locking khusus MySQL; verifikasi transaksi, locking, dan CSRF aktif (`APP_ENV=testing.mysql`) dijalankan pada suite `kelvin_toys_test` di atas.
+Membuat toko baru beserta admin pertamanya:
 
-## Dokumentasi Terkait
+```bash
+php artisan app:create-store
+```
 
-- [Aturan Bisnis & Poin Belum Final](docs/business-rules.md)
-- [Kontrak API & Konvensi Dasar](docs/api-contract.md)
-- [Rencana Implementasi per Modul](docs/implementation-plan.md)
-- [Catatan CLI Reset Data Operasional](docs/cli-reset-operational-data.md)
-- [Laporan QA Backend](docs/qa-backend-report.md) & [Kesiapan Deployment](docs/deployment-readiness.md)
+Perintah operasional lain yang tersedia antara lain `app:create-admin`, `app:deactivate-inactive-customers`, `app:release-expired-holds`, dan `app:audit-inventory-invariants`.
+
+Environment development dan production dijalankan terpisah (database dan konfigurasi sendiri-sendiri) agar uji coba tidak mengganggu data production.
+
+## Struktur Proyek
+
+```text
+app/
+  Console/Commands/   # buat toko/admin, nonaktifkan customer, audit stok, dll.
+  Events/             # event realtime (notifikasi, ketersediaan stok)
+  Http/Controllers/Api/V1/  # controller API per modul & peran
+  Http/Middleware/    # penjaga peran dan validitas sesi
+  Models/             # Store, Product, Order, Sale, SalesReturn, Stock*, dll.
+  Services/           # logika bisnis (finalisasi, notifikasi, dll.)
+routes/
+  api.php             # seluruh endpoint /api/v1
+  channels.php        # channel broadcast realtime
+database/
+  migrations/         # skema database
+```
+
+## Status
+
+Backend aktif dikembangkan bersama frontend-nya, dengan environment dev dan production terpisah. Frontend: [KelvinToys-Frontend](https://github.com/fadhlysyahputra02/KelvinToys-Frontend).
+
+---
+
+Project ini bagian dari portofolio Syahputra, yang membuka jasa pembuatan aplikasi web & mobile — terutama sistem operasional seperti kasir/stok, manajemen sekolah, dan ujian online.
