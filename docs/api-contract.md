@@ -84,6 +84,29 @@ Memeriksa kesiapan proses layanan API tanpa mengakses database dan tanpa mengeks
   }
   ```
 
+### `GET /api/v1/app-update`
+Manifest update in-app Android, disusun dari konfigurasi `APP_UPDATE_*` di `.env` (lihat `.env.example` dan `config/app_update.php`). File APK di-hosting statis di `public/app-updates/` pada VPS dan tidak masuk repo.
+- **Auth:** Publik (dicek aplikasi sebelum/sesudah login).
+- **Rate Limit:** `60` permintaan/menit per IP.
+- **Respons (`200 OK`)** bila belum ada rilis yang dikonfigurasi — bukan error:
+  ```json
+  {
+    "success": true,
+    "data": {
+      "update_available": false,
+      "platform": "android",
+      "latest_version_code": null,
+      "latest_version_name": null,
+      "min_supported_version_code": null,
+      "mandatory": false,
+      "release_notes": null,
+      "published_at": null,
+      "downloads": {}
+    }
+  }
+  ```
+- **Respons (`200 OK`)** bila terkonfigurasi: `update_available: true`, `latest_version_code` (integer), `latest_version_name`, `min_supported_version_code` (integer; versi di bawahnya wajib update, `0` berarti tanpa batas minimum), `mandatory` (boolean), `release_notes`, `published_at` (ISO 8601), dan `downloads` per ABI (`armeabi-v7a`, `arm64-v8a`, `universal`) berisi `url`, `sha256`, dan `size_bytes`. Hanya entri ber-URL HTTPS dengan `sha256` hex 64 karakter dan `size_bytes` integer `>= 0` yang diterbitkan; entri tidak valid dan ABI tidak dikenal dibuang. Bila tidak ada unduhan valid, respons kembali ke bentuk `update_available: false` di atas.
+
 ### `GET /sanctum/csrf-cookie`
 Menginisialisasi cookie sesi dan `XSRF-TOKEN` untuk klien Web sebelum melakukan `POST /api/v1/auth/web/login` atau `POST /api/v1/auth/logout`.
 - **Auth:** Publik (Web).

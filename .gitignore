@@ -29,3 +29,8 @@ _ide_helper.php
 Homestead.json
 Homestead.yaml
 Thumbs.db
+# APK update in-app di-hosting statis dari public/app-updates/ di VPS;
+# file APK tidak boleh masuk repo, foldernya saja yang dipertahankan.
+/public/app-updates/*
+!/public/app-updates/.gitkeep
+*.apk

@@ -75,6 +75,16 @@ class AppServiceProvider extends ServiceProvider
                 ));
         });
 
+        RateLimiter::for('app-update', function (Request $request): Limit {
+            return Limit::perMinute(60)
+                ->by($request->ip())
+                ->response(fn () => ApiResponse::error(
+                    'RATE_LIMITED',
+                    'Terlalu banyak permintaan. Silakan coba lagi nanti.',
+                    429,
+                ));
+        });
+
         RateLimiter::for('recovery-lookup', function (Request $request): Limit {
             $key = ($request->user()?->id ?? 'guest').'|'.$request->ip();
 
