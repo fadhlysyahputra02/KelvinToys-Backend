@@ -14,6 +14,7 @@ use App\Http\Controllers\Api\V1\Admin\SalesController;
 use App\Http\Controllers\Api\V1\Admin\StockOperationController;
 use App\Http\Controllers\Api\V1\Admin\UnifiedProductController;
 use App\Http\Controllers\Api\V1\Admin\WarehouseUserController;
+use App\Http\Controllers\Api\V1\AppUpdateController;
 use App\Http\Controllers\Api\V1\AuthController;
 use App\Http\Controllers\Api\V1\CustomerController;
 use App\Http\Controllers\Api\V1\DraftHoldController;
@@ -33,6 +34,10 @@ use Illuminate\Support\Facades\Route;
 
 Route::prefix('v1')->group(function (): void {
     Route::get('/health', HealthController::class);
+
+    // Manifest update in-app Android: publik agar bisa dicek sebelum login.
+    Route::middleware('throttle:app-update')
+        ->get('/app-update', AppUpdateController::class);
 
     Route::prefix('auth')->group(function (): void {
         Route::middleware('throttle:auth-login')->group(function (): void {
