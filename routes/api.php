@@ -1,5 +1,6 @@
 <?php
 
+use App\Http\Controllers\Api\V1\Admin\AdminDashboardController;
 use App\Http\Controllers\Api\V1\Admin\AdminReportController;
 use App\Http\Controllers\Api\V1\Admin\AdminReturnController;
 use App\Http\Controllers\Api\V1\Admin\CustomerController as AdminCustomerController;
@@ -149,6 +150,9 @@ Route::prefix('v1')->group(function (): void {
             Route::post('/{id}/inspect', [AdminReturnController::class, 'inspect'])->whereNumber('id');
             Route::get('/{id}/receipt', [AdminReturnController::class, 'receipt'])->whereNumber('id');
         });
+
+    Route::middleware(['auth:sanctum', 'auth.session_valid', 'role:'.User::ROLE_ADMINISTRATOR, 'throttle:admin-sensitive'])
+        ->get('/admin/dashboard', AdminDashboardController::class);
 
     Route::prefix('admin/reports')
         ->middleware(['auth:sanctum', 'auth.session_valid', 'role:'.User::ROLE_ADMINISTRATOR, 'throttle:admin-sensitive'])
