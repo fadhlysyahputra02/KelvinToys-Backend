@@ -30,6 +30,13 @@ use Illuminate\Support\Facades\Schema;
  *   dilengkapi snapshot kode/nama, supaya barang bisa di-hard-delete
  *   permanen meski punya riwayat transaksi; riwayat/invoice/retur tetap
  *   terbaca dari snapshot-nya.
+ *
+ * Resumable: DDL MySQL implicit-commit per statement, jadi kegagalan di
+ * tengah (mis. drop index unik checklist yang masih dipakai FK order_id,
+ * SQLSTATE 1553) meninggalkan keadaan parsial dan migrasi belum tercatat.
+ * Setiap langkah di bawah dijaga hasTable/hasColumn/hasIndex/cek FK dan
+ * backfill-nya idempoten, sehingga `migrate` ulang dari keadaan parsial
+ * mana pun melanjutkan sisa langkah tanpa mengulang yang sudah jalan.
  */
 return new class extends Migration
 {
@@ -70,76 +77,89 @@ return new class extends Migration
 
     public function up(): void
     {
-        Schema::create('stock_locations', function (Blueprint $table) {
-            $table->id();
-            $table->foreignId('store_id')->constrained('stores')->restrictOnDelete();
-            $table->string('type', 16)->index();
-            $table->string('name');
-            $table->boolean('is_active')->default(true);
-            $table->timestamps();
+        if (! Schema::hasTable('stock_locations')) {
+            Schema::create('stock_locations', function (Blueprint $table) {
+                $table->id();
+                $table->foreignId('store_id')->constrained('stores')->restrictOnDelete();
+                $table->string('type', 16)->index();
+                $table->string('name');
+                $table->boolean('is_active')->default(true);
+                $table->timestamps();
 
-            $table->unique(['store_id', 'type', 'name'], 'stock_locations_store_type_name_unique');
-            $table->index(['store_id', 'type', 'id'], 'stock_locations_store_type_id_idx');
-        });
+                $table->unique(['store_id', 'type', 'name'], 'stock_locations_store_type_name_unique');
+                $table->index(['store_id', 'type', 'id'], 'stock_locations_store_type_id_idx');
+            });
+        }
 
-        Schema::create('product_stock_locations', function (Blueprint $table) {
-            $table->id();
-            $table->foreignId('store_id')->constrained('stores')->restrictOnDelete();
-            $table->foreignId('product_id')->constrained('products')->cascadeOnDelete();
-            $table->foreignId('stock_location_id')->constrained('stock_locations')->restrictOnDelete();
-            $table->bigInteger('quantity_pieces')->default(0);
-            $table->bigInteger('reserved_pieces')->default(0);
-            $table->timestamps();
+        if (! Schema::hasTable('product_stock_locations')) {
+            Schema::create('product_stock_locations', function (Blueprint $table) {
+                $table->id();
+                $table->foreignId('store_id')->constrained('stores')->restrictOnDelete();
+                $table->foreignId('product_id')->constrained('products')->cascadeOnDelete();
+                $table->foreignId('stock_location_id')->constrained('stock_locations')->restrictOnDelete();
+                $table->bigInteger('quantity_pieces')->default(0);
+                $table->bigInteger('reserved_pieces')->default(0);
+                $table->timestamps();
 
-            $table->unique(['product_id', 'stock_location_id'], 'product_stock_locations_product_location_unique');
-            $table->index(['store_id', 'stock_location_id'], 'product_stock_locations_store_location_idx');
-        });
+                $table->unique(['product_id', 'stock_location_id'], 'product_stock_locations_product_location_unique');
+                $table->index(['store_id', 'stock_location_id'], 'product_stock_locations_store_location_idx');
+            });
+        }
 
-        Schema::create('order_item_stock_allocations', function (Blueprint $table) {
-            $table->id();
-            $table->foreignId('store_id')->constrained('stores')->restrictOnDelete();
-            $table->foreignId('order_id')->constrained('orders')->restrictOnDelete();
-            // Baris pesanan bisa diganti saat revisi; alokasi lama tetap
-            // tercatat sebagai riwayat dengan order_item_id null.
-            $table->foreignId('order_item_id')->nullable()->constrained('order_items')->nullOnDelete();
-            $table->foreignId('stock_hold_id')->nullable()->constrained('stock_holds')->nullOnDelete();
-            $table->foreignId('product_id')->nullable()->constrained('products')->nullOnDelete();
-            $table->foreignId('stock_location_id')->constrained('stock_locations')->restrictOnDelete();
-            $table->string('item_code_snapshot', 64);
-            $table->string('product_name_snapshot');
-            $table->string('location_name_snapshot');
-            $table->string('location_type_snapshot', 16);
-            $table->unsignedBigInteger('quantity_pieces');
-            $table->unsignedBigInteger('returned_pieces')->default(0);
-            $table->string('status', 24)->index();
-            $table->timestamps();
+        if (! Schema::hasTable('order_item_stock_allocations')) {
+            Schema::create('order_item_stock_allocations', function (Blueprint $table) {
+                $table->id();
+                $table->foreignId('store_id')->constrained('stores')->restrictOnDelete();
+                $table->foreignId('order_id')->constrained('orders')->restrictOnDelete();
+                // Baris pesanan bisa diganti saat revisi; alokasi lama tetap
+                // tercatat sebagai riwayat dengan order_item_id null.
+                $table->foreignId('order_item_id')->nullable()->constrained('order_items')->nullOnDelete();
+                $table->foreignId('stock_hold_id')->nullable()->constrained('stock_holds')->nullOnDelete();
+                $table->foreignId('product_id')->nullable()->constrained('products')->nullOnDelete();
+                $table->foreignId('stock_location_id')->constrained('stock_locations')->restrictOnDelete();
+                $table->string('item_code_snapshot', 64);
+                $table->string('product_name_snapshot');
+                $table->string('location_name_snapshot');
+                $table->string('location_type_snapshot', 16);
+                $table->unsignedBigInteger('quantity_pieces');
+                $table->unsignedBigInteger('returned_pieces')->default(0);
+                $table->string('status', 24)->index();
+                $table->timestamps();
 
-            $table->index(['order_id', 'status'], 'allocations_order_status_idx');
-            $table->index(['product_id', 'status'], 'allocations_product_status_idx');
-            $table->index(['stock_location_id', 'status'], 'allocations_location_status_idx');
-        });
+                $table->index(['order_id', 'status'], 'allocations_order_status_idx');
+                $table->index(['product_id', 'status'], 'allocations_product_status_idx');
+                $table->index(['stock_location_id', 'status'], 'allocations_location_status_idx');
+            });
+        }
 
-        Schema::table('users', function (Blueprint $table) {
-            // Role admin_gudang terikat satu gudang luar. nullOnDelete:
-            // gudang luar boleh dihapus bila tidak ada user aktif; user
-            // nonaktif yang tertinggal kehilangan ikatan lokasinya dan
-            // wajib diikat ulang sebelum diaktifkan kembali.
-            $table->foreignId('stock_location_id')
-                ->nullable()
-                ->after('store_id')
-                ->constrained('stock_locations')
-                ->nullOnDelete();
-        });
+        if (! Schema::hasColumn('users', 'stock_location_id')) {
+            Schema::table('users', function (Blueprint $table) {
+                // Role admin_gudang terikat satu gudang luar. nullOnDelete:
+                // gudang luar boleh dihapus bila tidak ada user aktif; user
+                // nonaktif yang tertinggal kehilangan ikatan lokasinya dan
+                // wajib diikat ulang sebelum diaktifkan kembali.
+                $table->foreignId('stock_location_id')
+                    ->nullable()
+                    ->after('store_id')
+                    ->constrained('stock_locations')
+                    ->nullOnDelete();
+            });
+        }
 
-        Schema::table('warehouse_checklists', function (Blueprint $table) {
-            $table->foreignId('stock_location_id')
-                ->nullable()
-                ->after('order_id')
-                ->constrained('stock_locations')
-                ->restrictOnDelete();
-        });
+        if (! Schema::hasColumn('warehouse_checklists', 'stock_location_id')) {
+            Schema::table('warehouse_checklists', function (Blueprint $table) {
+                $table->foreignId('stock_location_id')
+                    ->nullable()
+                    ->after('order_id')
+                    ->constrained('stock_locations')
+                    ->restrictOnDelete();
+            });
+        }
 
         foreach (['stock_movements', 'stock_receipt_items', 'stock_operations'] as $tableName) {
+            if (Schema::hasColumn($tableName, 'stock_location_id')) {
+                continue;
+            }
             Schema::table($tableName, function (Blueprint $table) {
                 $table->foreignId('stock_location_id')
                     ->nullable()
@@ -149,10 +169,16 @@ return new class extends Migration
         }
 
         foreach ($this->snapshotTables as $tableName) {
-            Schema::table($tableName, function (Blueprint $table) {
-                $table->string('item_code_snapshot', 64)->nullable();
-                $table->string('product_name_snapshot')->nullable();
-            });
+            if (! Schema::hasColumn($tableName, 'item_code_snapshot')) {
+                Schema::table($tableName, function (Blueprint $table) {
+                    $table->string('item_code_snapshot', 64)->nullable();
+                });
+            }
+            if (! Schema::hasColumn($tableName, 'product_name_snapshot')) {
+                Schema::table($tableName, function (Blueprint $table) {
+                    $table->string('product_name_snapshot')->nullable();
+                });
+            }
         }
 
         $this->backfillLocationsAndStock();
@@ -170,25 +196,65 @@ return new class extends Migration
                 ),
             ]);
 
-        Schema::table('warehouse_checklists', function (Blueprint $table) {
-            $table->dropUnique('warehouse_checklists_order_unique');
-            $table->unique(['order_id', 'stock_location_id'], 'warehouse_checklists_order_location_unique');
-        });
+        // MySQL: FK order_id memakai index unik lama sebagai index
+        // pendukungnya, jadi dropUnique langsung gagal SQLSTATE 1553
+        // (index needed in a foreign key constraint). Tambah index
+        // biasa order_id DULU sebagai pengganti pendukung FK, baru
+        // drop unik lama, lalu tambah unik (order, lokasi). Index
+        // biasa itu dipertahankan: FK tetap membutuhkannya setelah
+        // unik lama hilang, dan down() memakainya juga.
+        if (! Schema::hasIndex('warehouse_checklists', 'warehouse_checklists_order_idx')) {
+            Schema::table('warehouse_checklists', function (Blueprint $table) {
+                $table->index('order_id', 'warehouse_checklists_order_idx');
+            });
+        }
+        if (Schema::hasIndex('warehouse_checklists', 'warehouse_checklists_order_unique')) {
+            Schema::table('warehouse_checklists', function (Blueprint $table) {
+                $table->dropUnique('warehouse_checklists_order_unique');
+            });
+        }
+        if (! Schema::hasIndex('warehouse_checklists', 'warehouse_checklists_order_location_unique')) {
+            Schema::table('warehouse_checklists', function (Blueprint $table) {
+                $table->unique(['order_id', 'stock_location_id'], 'warehouse_checklists_order_location_unique');
+            });
+        }
 
         foreach ($this->historyTables as $tableName) {
+            $this->relaxProductForeignKey($tableName);
+        }
+    }
+
+    /**
+     * Longgarkan FK product_id tabel riwayat menjadi nullable +
+     * nullOnDelete. Resumable: FK yang sudah nullOnDelete dibiarkan,
+     * FK yang hilang (gagal di antara drop dan add) langsung ditambah,
+     * FK lama di-drop dulu sebelum kolom diubah.
+     */
+    private function relaxProductForeignKey(string $tableName): void
+    {
+        $foreignKey = collect(Schema::getForeignKeys($tableName))
+            ->first(fn (array $fk): bool => $fk['columns'] === ['product_id']
+                && $fk['foreign_table'] === 'products');
+
+        if ($foreignKey !== null
+            && strtolower((string) $foreignKey['on_delete']) === 'set null') {
+            return;
+        }
+
+        if ($foreignKey !== null) {
             Schema::table($tableName, function (Blueprint $table) {
                 $table->dropForeign(['product_id']);
             });
-            Schema::table($tableName, function (Blueprint $table) {
-                $table->unsignedBigInteger('product_id')->nullable()->change();
-            });
-            Schema::table($tableName, function (Blueprint $table) {
-                $table->foreign('product_id')
-                    ->references('id')
-                    ->on('products')
-                    ->nullOnDelete();
-            });
         }
+        Schema::table($tableName, function (Blueprint $table) {
+            $table->unsignedBigInteger('product_id')->nullable()->change();
+        });
+        Schema::table($tableName, function (Blueprint $table) {
+            $table->foreign('product_id')
+                ->references('id')
+                ->on('products')
+                ->nullOnDelete();
+        });
     }
 
     public function down(): void
@@ -200,9 +266,11 @@ return new class extends Migration
             if (! Schema::hasTable($tableName)) {
                 continue;
             }
-            Schema::table($tableName, function (Blueprint $table) {
-                $table->dropForeign(['product_id']);
-            });
+            if (Schema::hasForeignKey($tableName, ['product_id'])) {
+                Schema::table($tableName, function (Blueprint $table) {
+                    $table->dropForeign(['product_id']);
+                });
+            }
             Schema::table($tableName, function (Blueprint $table) {
                 $table->unsignedBigInteger('product_id')->nullable(false)->change();
             });
@@ -215,19 +283,37 @@ return new class extends Migration
         }
 
         if (Schema::hasTable('warehouse_checklists')) {
-            Schema::table('warehouse_checklists', function (Blueprint $table) {
-                $table->dropUnique('warehouse_checklists_order_location_unique');
-                $table->unique('order_id', 'warehouse_checklists_order_unique');
-            });
-            Schema::table('warehouse_checklists', function (Blueprint $table) {
-                $table->dropConstrainedForeignId('stock_location_id');
-            });
+            // Index biasa warehouse_checklists_order_idx dari up()
+            // dipertahankan sebagai pendukung FK order_id selama
+            // unik (order, lokasi) di-drop dan unik order_id dibuat.
+            if (Schema::hasIndex('warehouse_checklists', 'warehouse_checklists_order_location_unique')) {
+                Schema::table('warehouse_checklists', function (Blueprint $table) {
+                    $table->dropUnique('warehouse_checklists_order_location_unique');
+                });
+            }
+            if (! Schema::hasIndex('warehouse_checklists', 'warehouse_checklists_order_unique')) {
+                Schema::table('warehouse_checklists', function (Blueprint $table) {
+                    $table->unique('order_id', 'warehouse_checklists_order_unique');
+                });
+            }
+            if (Schema::hasColumn('warehouse_checklists', 'stock_location_id')) {
+                Schema::table('warehouse_checklists', function (Blueprint $table) {
+                    $table->dropConstrainedForeignId('stock_location_id');
+                });
+            }
         }
 
         foreach ($this->snapshotTables as $tableName) {
-            if (Schema::hasTable($tableName)) {
-                Schema::table($tableName, function (Blueprint $table) {
-                    $table->dropColumn(['item_code_snapshot', 'product_name_snapshot']);
+            if (! Schema::hasTable($tableName)) {
+                continue;
+            }
+            $columns = array_values(array_filter(
+                ['item_code_snapshot', 'product_name_snapshot'],
+                fn (string $column): bool => Schema::hasColumn($tableName, $column),
+            ));
+            if ($columns !== []) {
+                Schema::table($tableName, function (Blueprint $table) use ($columns) {
+                    $table->dropColumn($columns);
                 });
             }
         }
@@ -331,11 +417,24 @@ return new class extends Migration
             ->orderBy('order_items.id')
             ->get();
 
+        // Resumable: baris pesanan/hold yang alokasi backfill-nya
+        // sudah ter-insert pada percobaan sebelumnya dilewati, bukan
+        // diduplikasi.
+        $allocatedOrderItemIds = DB::table('order_item_stock_allocations')
+            ->whereNotNull('order_item_id')
+            ->pluck('order_item_id')
+            ->flip();
+        $allocatedHoldIds = DB::table('order_item_stock_allocations')
+            ->whereNotNull('stock_hold_id')
+            ->pluck('stock_hold_id')
+            ->flip();
+
         foreach ($orderItems->chunk(500) as $chunk) {
             $rows = [];
             foreach ($chunk as $item) {
                 $locationId = $storeLocationByStore[$item->store_id] ?? null;
-                if ($locationId === null || (int) $item->total_pieces <= 0) {
+                if ($locationId === null || (int) $item->total_pieces <= 0
+                    || $allocatedOrderItemIds->has($item->order_item_id)) {
                     continue;
                 }
                 $rows[] = [
@@ -383,7 +482,8 @@ return new class extends Migration
             $rows = [];
             foreach ($chunk as $hold) {
                 $locationId = $storeLocationByStore[$hold->store_id] ?? null;
-                if ($locationId === null || (int) $hold->held_pieces <= 0) {
+                if ($locationId === null || (int) $hold->held_pieces <= 0
+                    || $allocatedHoldIds->has($hold->hold_id)) {
                     continue;
                 }
                 $rows[] = [

@@ -30,18 +30,24 @@ return new class extends Migration
 {
     public function up(): void
     {
-        Schema::create('user_accesses', function (Blueprint $table) {
-            $table->id();
-            // Akun karyawan yang dihapus permanen ikut menghapus
-            // pivot-nya; riwayat transaksi dijaga aturan hapus akun
-            // (berriwayat hanya dinonaktifkan), bukan FK ini.
-            $table->foreignId('user_id')->constrained('users')->cascadeOnDelete();
-            $table->string('access', 32);
-            $table->timestamps();
+        // Resumable: bila percobaan sebelumnya gagal setelah tabel
+        // terbuat (DDL MySQL implicit-commit), migrate ulang tidak
+        // gagal di create dan backfill insertOrIgnore di bawah
+        // melengkapi pivot yang belum masuk.
+        if (! Schema::hasTable('user_accesses')) {
+            Schema::create('user_accesses', function (Blueprint $table) {
+                $table->id();
+                // Akun karyawan yang dihapus permanen ikut menghapus
+                // pivot-nya; riwayat transaksi dijaga aturan hapus akun
+                // (berriwayat hanya dinonaktifkan), bukan FK ini.
+                $table->foreignId('user_id')->constrained('users')->cascadeOnDelete();
+                $table->string('access', 32);
+                $table->timestamps();
 
-            $table->unique(['user_id', 'access'], 'user_accesses_user_access_unique');
-            $table->index(['access', 'user_id'], 'user_accesses_access_user_idx');
-        });
+                $table->unique(['user_id', 'access'], 'user_accesses_user_access_unique');
+                $table->index(['access', 'user_id'], 'user_accesses_access_user_idx');
+            });
+        }
 
         $now = now();
 
