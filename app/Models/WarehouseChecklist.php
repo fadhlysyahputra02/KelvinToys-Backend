@@ -24,6 +24,8 @@ class WarehouseChecklist extends Model
         'status',
         'completed_by',
         'completed_at',
+        'stock_deducted_at',
+        'stock_deducted_by',
     ];
 
     protected function casts(): array
@@ -33,6 +35,8 @@ class WarehouseChecklist extends Model
             'stock_location_id' => 'integer',
             'completed_by' => 'integer',
             'completed_at' => 'datetime',
+            'stock_deducted_by' => 'integer',
+            'stock_deducted_at' => 'datetime',
         ];
     }
 
@@ -56,8 +60,23 @@ class WarehouseChecklist extends Model
         return $this->belongsTo(User::class, 'completed_by');
     }
 
+    public function deductor(): BelongsTo
+    {
+        return $this->belongsTo(User::class, 'stock_deducted_by');
+    }
+
     public function isCompleted(): bool
     {
         return $this->status === self::STATUS_COMPLETED;
+    }
+
+    /**
+     * Stok lokasi checklist ini sudah berkurang (tepat sekali).
+     * Membuka lagi checklist tidak mengembalikan stok; menyelesaikan
+     * ulang tidak mengurangi lagi.
+     */
+    public function isStockDeducted(): bool
+    {
+        return $this->stock_deducted_at !== null;
     }
 }

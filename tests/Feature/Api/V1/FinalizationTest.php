@@ -176,16 +176,33 @@ class FinalizationTest extends TestCase
             ->assertJsonPath('data.order.status', 'finalized')
             ->assertJsonPath('data.order.sale_id', $saleId);
 
-        // Inventory after final A: sellable=4, reserved=0, temp B=2, available=2
+        // Finalize tidak mengurangi stok fisik: sellable tetap 10,
+        // reservasi 6 menahan, temp B=2, available=2.
+        $product->refresh();
+        $this->assertSame(10, $product->sellable_stock);
+        $this->assertSame(6, $product->reserved_stock);
+        $this->assertSame(2, $product->activeTemporaryHeldStock());
+        $this->assertSame(2, $product->availableStock());
+        $this->assertSame(StockReservation::STATUS_FULFILLED, StockReservation::query()->where('order_id', $orderA->id)->firstOrFail()->status);
+        $this->assertSame(0, StockMovement::query()->where('reference_type', 'sale')->where('reference_id', $saleId)->count());
+
+        // Checklist lengkap mengurangi tepat sekali: sellable 4.
+        $detail = $this->withToken($adminToken)
+            ->getJson("/api/v1/checklists/{$orderA->id}")->assertOk();
+        $checklistItemId = (int) $detail->json('data.checklist_detail.groups.0.items.0.id');
+        $this->withToken($adminToken)
+            ->patchJson("/api/v1/checklists/{$orderA->id}/items/{$checklistItemId}", ['is_checked' => true])
+            ->assertOk();
+        $this->withToken($adminToken)
+            ->postJson("/api/v1/checklists/{$orderA->id}/complete")
+            ->assertOk()
+            ->assertJsonPath('data.stock_deduction.deducted_pieces', 6);
         $product->refresh();
         $this->assertSame(4, $product->sellable_stock);
         $this->assertSame(0, $product->reserved_stock);
-        $this->assertSame(2, $product->activeTemporaryHeldStock());
-        $this->assertSame(2, $product->availableStock());
-
-        // Reservation fulfilled & StockMovement created once
-        $this->assertSame(StockReservation::STATUS_FULFILLED, StockReservation::query()->where('order_id', $orderA->id)->firstOrFail()->status);
-        $this->assertSame(-6, StockMovement::query()->where('reference_type', 'sale')->where('reference_id', $saleId)->firstOrFail()->quantity_delta);
+        $this->assertSame(-6, StockMovement::query()
+            ->where('movement_type', StockMovement::TYPE_CHECKLIST_DEDUCTION)
+            ->where('product_id', $product->id)->firstOrFail()->quantity_delta);
 
         // Master cost changes later -> old sale snapshot untouched
         $this->withToken($adminToken)

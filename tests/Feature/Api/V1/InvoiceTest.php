@@ -403,7 +403,9 @@ class InvoiceTest extends TestCase
         Carbon::setTestNow();
 
         $this->assertSame($mixedFirst->json('data.transaction_at'), $mixedSecond->json('data.transaction_at'));
-        $this->assertSame(13, $product->fresh()->sellable_stock);
+        // Fisik belum berkurang (checklist belum lengkap); reservasi menahan.
+        $this->assertSame(20, $product->fresh()->sellable_stock);
+        $this->assertSame(7, $product->fresh()->reserved_stock);
         $this->assertSame(2, SalePayment::query()->count());
     }
 
@@ -487,6 +489,6 @@ class InvoiceTest extends TestCase
 
         $this->assertNotNull($printAudit);
         $this->assertFalse($printAudit->changes['physical_print_confirmed']);
-        $this->assertSame(98, $product->fresh()->sellable_stock);
+        $this->assertSame(100, $product->fresh()->sellable_stock); // checklist belum lengkap
     }
 }

@@ -10,6 +10,7 @@ use App\Models\OrderItem;
 use App\Models\OrderItemStockAllocation;
 use App\Models\Product;
 use App\Models\StockHold;
+use App\Models\StockMovement;
 use App\Models\StockReservation;
 use App\Models\User;
 use App\Support\BelowCostEvaluator;
@@ -856,9 +857,28 @@ class OrderService
 
                 $now = now();
 
-                // Alokasi lokasi lama dilepas ke lokasi asalnya, lalu
-                // reservasi lama dilepas dan delta agregat diterapkan.
-                $this->stockLocations->releaseOrderReservedAllocations((int) $order->id);
+                // Alokasi lokasi lama dilepas ke lokasi asalnya:
+                // bagian belum terkurangi checklist hanya melepas
+                // reservasi (stok fisik utuh), bagian yang sudah
+                // terkurangi di-restock ke lokasi asal + log. Lalu
+                // reservasi lama dilepas dan delta agregat diterapkan
+                // hanya terhadap bagian yang masih ter-reservasi.
+                $releaseSummary = $this->stockLocations->releaseOrderReservedAllocations(
+                    (int) $order->id,
+                    $actor,
+                    StockMovement::TYPE_REVISION_RESTOCK,
+                    'Revisi pesanan '.$order->order_number.': '.$reason,
+                );
+
+                // Produk dimuat ulang terkunci: pelepasan di atas bisa
+                // menaikkan sellable_stock (restock bagian terkurangi)
+                // dan instance lama tidak boleh menimpanya kembali.
+                $products = Product::query()
+                    ->whereIn('id', $unionProductIds)
+                    ->orderBy('id')
+                    ->lockForUpdate()
+                    ->get()
+                    ->keyBy('id');
 
                 // Release all existing active reservations for this order and apply delta to products
                 foreach ($order->reservations->where('status', StockReservation::STATUS_ACTIVE) as $res) {
@@ -870,9 +890,14 @@ class OrderService
                 }
 
                 foreach ($unionProductIds as $pid) {
-                    $oldReserved = (int) ($activeReservationsByProduct->get($pid) ?? 0);
+                    // reserved_stock agregat hanya menahan bagian lama
+                    // yang belum terkurangi checklist; bagian terkurangi
+                    // sudah keluar dari reserved saat checklist lengkap.
+                    $oldStillReserved = isset($releaseSummary[$pid])
+                        ? (int) $releaseSummary[$pid]['released_reserved_pieces']
+                        : (int) ($activeReservationsByProduct->get($pid) ?? 0);
                     $newReserved = (int) ($newReservedByProduct[$pid] ?? 0);
-                    $delta = $newReserved - $oldReserved;
+                    $delta = $newReserved - $oldStillReserved;
 
                     if ($delta !== 0) {
                         /** @var Product $product */
@@ -1051,12 +1076,22 @@ class OrderService
                         $hold->release_reason = 'order_cancelled';
                         $hold->save();
                     }
-                    $this->stockLocations->releaseOrderHoldAllocations((int) $order->id);
+                    $this->stockLocations->releaseOrderHoldAllocations((int) $order->id, actor: $actor, notes: 'Pesanan '.$order->order_number.' dibatalkan: '.$trimmedReason);
                 }
 
                 if ($order->status === Order::STATUS_CONFIRMED) {
                     // Reservasi lokasi kembali ke lokasi asal alokasi.
-                    $this->stockLocations->releaseOrderReservedAllocations((int) $order->id);
+                    // Sebelum checklist lengkap: stok fisik tidak
+                    // berkurang dan tidak berubah, hanya reservasi
+                    // dilepas. Setelah checklist lengkap: bagian yang
+                    // sudah terkurangi di-restock ke lokasi asal.
+                    // Keduanya tercatat log per lokasi.
+                    $releaseSummary = $this->stockLocations->releaseOrderReservedAllocations(
+                        (int) $order->id,
+                        $actor,
+                        StockMovement::TYPE_CANCEL_RESTOCK,
+                        'Pesanan '.$order->order_number.' dibatalkan: '.$trimmedReason,
+                    );
 
                     $activeReservations = $order->reservations->where('status', StockReservation::STATUS_ACTIVE);
                     $productIds = $activeReservations->pluck('product_id')->unique()->sort()->values()->all();
@@ -1068,21 +1103,30 @@ class OrderService
                         ->get()
                         ->keyBy('id');
 
-                    foreach ($activeReservations as $res) {
-                        /** @var Product|null $product */
-                        $product = $products->get($res->product_id);
-                        if ($product !== null) {
-                            $product->reserved_stock = max(0, ((int) $product->reserved_stock) - (int) $res->reserved_pieces);
-                            $product->inventory_revision = ((int) ($product->inventory_revision ?? 1)) + 1;
-                            $product->save();
-
-                            InventoryBroadcaster::dispatchAfterCommit(
-                                $product->id,
-                                (int) $product->inventory_revision,
-                                'order_cancelled',
-                            );
+                    // reserved_stock agregat hanya turun sebesar bagian
+                    // yang masih ter-reservasi (belum terkurangi
+                    // checklist); bagian terkurangi sudah keluar dari
+                    // reserved saat checklist lengkap.
+                    foreach ($products as $product) {
+                        $releasedReserved = isset($releaseSummary[$product->id])
+                            ? (int) $releaseSummary[$product->id]['released_reserved_pieces']
+                            : (int) $activeReservations
+                                ->where('product_id', $product->id)
+                                ->sum('reserved_pieces');
+                        if ($releasedReserved > 0) {
+                            $product->reserved_stock = max(0, ((int) $product->reserved_stock) - $releasedReserved);
                         }
+                        $product->inventory_revision = ((int) ($product->inventory_revision ?? 1)) + 1;
+                        $product->save();
 
+                        InventoryBroadcaster::dispatchAfterCommit(
+                            $product->id,
+                            (int) $product->inventory_revision,
+                            'order_cancelled',
+                        );
+                    }
+
+                    foreach ($activeReservations as $res) {
                         $res->status = StockReservation::STATUS_RELEASED;
                         $res->released_at = $now;
                         $res->released_by = $actor->id;
@@ -1092,6 +1136,7 @@ class OrderService
                         $releasedSummary[] = [
                             'product_id' => $res->product_id,
                             'released_pieces' => (int) $res->reserved_pieces,
+                            'restocked_pieces' => (int) ($releaseSummary[$res->product_id]['restocked_pieces'] ?? 0),
                         ];
                     }
                 }
@@ -1165,7 +1210,7 @@ class OrderService
 
         // Gudang: pesanan terkonfirmasi masuk checklist pengambilan
         // barang. Tanpa nilai uang (gudang tidak melihat harga/modal).
-        $this->notifications->notifyWarehouseLocationUsers(
+        $this->notifications->notifyChecklistLocationUsers(
             storeId: (int) $order->store_id,
             exceptUserId: (int) $actor->id,
             type: 'warehouse_checklist.ready',

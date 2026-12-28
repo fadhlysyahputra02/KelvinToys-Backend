@@ -117,38 +117,16 @@ class AppNotificationService
     }
 
     /**
-     * Notifikasi untuk semua pengguna gudang aktif satu toko, kecuali
-     * pelaku ($exceptUserId).
-     *
-     * @return Collection<int, AppNotification>
-     */
-    public function notifyWarehouseUsers(
-        int $storeId,
-        ?int $exceptUserId,
-        string $type,
-        string $title,
-        string $body,
-        ?string $targetType = null,
-        ?int $targetId = null,
-        ?string $targetPath = null,
-        ?string $dedupeKey = null,
-    ): Collection {
-        return $this->notifyRole(
-            User::ROLE_WAREHOUSE, $storeId, $exceptUserId, $type, $title, $body,
-            $targetType, $targetId, $targetPath, $dedupeKey,
-        );
-    }
-
-    /**
-     * Notifikasi checklist ke gudang lokasi ambil terkait saja:
-     * role warehouse bila lokasi store kebagian alokasi, admin_gudang
-     * yang terikat gudang luar yang kebagian alokasi. Lokasi diambil
+     * Notifikasi checklist ke penanggung jawab lokasi ambil terkait:
+     * lokasi store menjadi pekerjaan admin utama, gudang luar menjadi
+     * pekerjaan admin_gudang yang terikat gudang itu. Lokasi diambil
      * dari alokasi aktif/consumed pesanan bila $locationIds null.
+     * Admin gudang belum terikat tidak menerima notifikasi checklist.
      *
      * @param  list<int>|null  $locationIds
      * @return Collection<int, AppNotification>
      */
-    public function notifyWarehouseLocationUsers(
+    public function notifyChecklistLocationUsers(
         int $storeId,
         ?int $exceptUserId,
         string $type,
@@ -180,7 +158,7 @@ class AppNotificationService
             ->pluck('id')
             ->map(fn ($id): int => (int) $id)
             ->all();
-        $includeStoreWarehouse = $locationIds === null
+        $includeStoreLocation = $locationIds === null
             || array_intersect($locationIds, $storeLocationIds) !== [];
         $externalLocationIds = $locationIds === null
             ? StockLocation::withoutGlobalScopes()
@@ -191,16 +169,12 @@ class AppNotificationService
                 ->all()
             : array_values(array_diff($locationIds, $storeLocationIds));
 
-        // Penerima berdasarkan akses, bukan role utama: akun
-        // multi-akses sales+warehouse tetap menerima notifikasi
-        // gudang store, sales+admin_gudang menerima notifikasi
-        // gudang luarnya. withAccess mencakup fallback role legacy.
         $recipients = User::query()
             ->where('store_id', $storeId)
             ->where('is_active', true)
-            ->where(function ($query) use ($includeStoreWarehouse, $externalLocationIds): void {
-                if ($includeStoreWarehouse) {
-                    $query->orWhere(fn ($q) => $q->withAccess(User::ROLE_WAREHOUSE));
+            ->where(function ($query) use ($includeStoreLocation, $externalLocationIds): void {
+                if ($includeStoreLocation) {
+                    $query->orWhere('role', User::ROLE_ADMINISTRATOR);
                 }
                 if ($externalLocationIds !== []) {
                     $query->orWhere(function ($q) use ($externalLocationIds): void {

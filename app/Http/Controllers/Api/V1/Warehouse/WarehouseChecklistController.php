@@ -13,9 +13,17 @@ use Illuminate\Http\Request;
 use Illuminate\Validation\Rule;
 
 /**
- * Checklist gudang per lokasi ambil. Daftar/detail: warehouse hanya
- * lokasi store, admin_gudang hanya gudang luarnya, admin memantau
- * semua lokasi. Centang/selesai/buka lagi hanya gudang lokasi terkait.
+ * Checklist pengambilan per lokasi ambil. Admin utama boleh melihat
+ * dan mencentang/menyelesaikan/membuka checklist setiap sales order
+ * di semua lokasi; admin_gudang hanya gudang luar yang ditugaskan
+ * kepadanya (belum terikat ditolak 403 sampai admin utama
+ * menugaskan). Role gudang lama (warehouse) sudah dihapus.
+ *
+ * Menyelesaikan checklist lokasi mengurangi stok fisik lokasi itu
+ * tepat sekali (lihat stock_deduction pada response); hasil centang
+ * admin_gudang tersinkron ke payload admin utama yang sama dan
+ * disiarkan realtime (channel store.{id}.checklists.updates,
+ * event warehouse_checklist.changed).
  */
 class WarehouseChecklistController extends Controller
 {
@@ -34,6 +42,9 @@ class WarehouseChecklistController extends Controller
 
         /** @var User $actor */
         $actor = $request->user();
+        if ($guard = $this->unboundGuard($actor)) {
+            return $guard;
+        }
         $status = $validated['status'] ?? 'pending';
         $perPage = (int) ($validated['per_page'] ?? 25);
         $page = (int) ($validated['page'] ?? 1);
@@ -69,7 +80,7 @@ class WarehouseChecklistController extends Controller
                     return null;
                 }
 
-                return $this->checklists->summaryArray($order, $checklists);
+                return $this->checklists->summaryArray($order, $checklists, $actor);
             })
             ->filter()
             ->filter(function (array $summary) use ($status): bool {
@@ -100,6 +111,9 @@ class WarehouseChecklistController extends Controller
     {
         /** @var User $actor */
         $actor = $request->user();
+        if ($guard = $this->unboundGuard($actor)) {
+            return $guard;
+        }
 
         $order = Order::query()->with(['owner', 'sale:id,order_id,sale_number'])->find($orderId);
         if ($order === null) {
@@ -124,7 +138,7 @@ class WarehouseChecklistController extends Controller
         }
 
         return ApiResponse::success([
-            'checklist_detail' => $this->checklists->detailArray($order, $checklists),
+            'checklist_detail' => $this->checklists->detailArray($order, $checklists, $actor),
         ]);
     }
 
@@ -136,6 +150,9 @@ class WarehouseChecklistController extends Controller
 
         /** @var User $actor */
         $actor = $request->user();
+        if ($guard = $this->unboundGuard($actor)) {
+            return $guard;
+        }
 
         $result = $this->checklists->setItemChecked(
             orderId: $orderId,
@@ -146,7 +163,7 @@ class WarehouseChecklistController extends Controller
             userAgent: $request->userAgent(),
         );
 
-        return $this->respond($result);
+        return $this->respond($result, $actor);
     }
 
     public function complete(Request $request, int $orderId): JsonResponse
@@ -157,6 +174,9 @@ class WarehouseChecklistController extends Controller
 
         /** @var User $actor */
         $actor = $request->user();
+        if ($guard = $this->unboundGuard($actor)) {
+            return $guard;
+        }
 
         $result = $this->checklists->complete(
             orderId: $orderId,
@@ -166,7 +186,7 @@ class WarehouseChecklistController extends Controller
             stockLocationId: isset($validated['stock_location_id']) ? (int) $validated['stock_location_id'] : null,
         );
 
-        return $this->respond($result);
+        return $this->respond($result, $actor);
     }
 
     public function reopen(Request $request, int $orderId): JsonResponse
@@ -177,6 +197,9 @@ class WarehouseChecklistController extends Controller
 
         /** @var User $actor */
         $actor = $request->user();
+        if ($guard = $this->unboundGuard($actor)) {
+            return $guard;
+        }
 
         $result = $this->checklists->reopen(
             orderId: $orderId,
@@ -186,13 +209,26 @@ class WarehouseChecklistController extends Controller
             stockLocationId: isset($validated['stock_location_id']) ? (int) $validated['stock_location_id'] : null,
         );
 
-        return $this->respond($result);
+        return $this->respond($result, $actor);
     }
 
     /**
      * @param  array<string, mixed>  $result
      */
-    private function respond(array $result): JsonResponse
+    private function unboundGuard(User $actor): ?JsonResponse
+    {
+        if (! $this->checklists->isUnboundAdminGudang($actor)) {
+            return null;
+        }
+
+        return ApiResponse::error(
+            'ADMIN_GUDANG_LOCATION_REQUIRED',
+            'Akun admin gudang belum terikat gudang luar. Hubungi admin utama toko untuk penugasan sebelum checklist.',
+            403,
+        );
+    }
+
+    private function respond(array $result, User $actor): JsonResponse
     {
         if (! empty($result['error'])) {
             $err = $result['error'];
@@ -203,9 +239,14 @@ class WarehouseChecklistController extends Controller
         /** @var Order $order */
         $order = $result['order'];
 
-        return ApiResponse::success([
-            'checklist_detail' => $this->checklists->detailArray($order, $result['checklists']),
+        $payload = [
+            'checklist_detail' => $this->checklists->detailArray($order, $result['checklists'], $actor),
             'idempotent_replay' => (bool) ($result['idempotent_replay'] ?? false),
-        ]);
+        ];
+        if (isset($result['stock_deduction'])) {
+            $payload['stock_deduction'] = $result['stock_deduction'];
+        }
+
+        return ApiResponse::success($payload);
     }
 }

@@ -12,7 +12,7 @@ use Symfony\Component\HttpFoundation\Response;
  * Gerbang otorisasi endpoint berdasarkan role/akses.
  *
  * Administrator lolos hanya lewat users.role. Akun karyawan lolos
- * bila salah satu akses pivot-nya (sales/warehouse/admin_gudang)
+ * bila salah satu akses pivot-nya (sales/admin_gudang)
  * termasuk yang diminta route, sehingga akun multi-akses bisa
  * memakai endpoint tiap aksesnya dan pencabutan satu akses langsung
  * menolak request berikutnya ke endpoint akses itu (403) tanpa

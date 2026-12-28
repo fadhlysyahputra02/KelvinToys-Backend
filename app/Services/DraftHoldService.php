@@ -508,6 +508,8 @@ class DraftHoldService
                         $hold->status === StockHold::STATUS_EXPIRED
                             ? OrderItemStockAllocation::STATUS_EXPIRED
                             : OrderItemStockAllocation::STATUS_RELEASED,
+                        $actor,
+                        'Hold pesanan '.$order->order_number.' dilepas manual.',
                     );
                     $releasedCount++;
                 }

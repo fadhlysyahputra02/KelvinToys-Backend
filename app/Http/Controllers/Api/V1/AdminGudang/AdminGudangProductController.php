@@ -212,23 +212,28 @@ class AdminGudangProductController extends Controller
             $product->inventory_revision = ((int) ($product->inventory_revision ?? 1)) + 1;
             $product->save();
 
-            if ($removedQty !== 0) {
-                StockMovement::query()->create([
-                    'product_id' => $product->id,
-                    'stock_location_id' => $location->id,
-                    'item_code_snapshot' => $product->item_code,
-                    'product_name_snapshot' => $product->name,
-                    'stock_bucket' => StockMovement::BUCKET_SELLABLE,
-                    'movement_type' => 'external_warehouse_stock_removed',
-                    'quantity_delta' => -$removedQty,
-                    'balance_before' => $aggregateBefore,
-                    'balance_after' => (int) $product->sellable_stock,
-                    'reference_type' => 'stock_location',
-                    'reference_id' => $location->id,
-                    'actor_id' => $actor->id,
-                    'notes' => "Barang dihapus dari {$location->label()} oleh {$actor->name}",
-                ]);
-            }
+            // Hapus stok selalu tercatat, termasuk qty 0.
+            StockMovement::query()->create([
+                'product_id' => $product->id,
+                'stock_location_id' => $location->id,
+                'from_stock_location_id' => $location->id,
+                'to_stock_location_id' => null,
+                'item_code_snapshot' => $product->item_code,
+                'product_name_snapshot' => $product->name,
+                'stock_bucket' => StockMovement::BUCKET_SELLABLE,
+                'movement_type' => 'external_warehouse_stock_removed',
+                'quantity_delta' => -$removedQty,
+                'balance_before' => $aggregateBefore,
+                'balance_after' => (int) $product->sellable_stock,
+                'location_balance_before' => $removedQty,
+                'location_balance_after' => 0,
+                'reserved_before' => (int) $row->reserved_pieces,
+                'reserved_after' => (int) $row->reserved_pieces,
+                'reference_type' => 'stock_location',
+                'reference_id' => $location->id,
+                'actor_id' => $actor->id,
+                'notes' => "Barang dihapus dari {$location->label()} oleh {$actor->name}",
+            ]);
 
             AuditLog::query()->create([
                 'store_id' => $actor->store_id,
@@ -368,30 +373,38 @@ class AdminGudangProductController extends Controller
                 $product->inventory_revision = ((int) ($product->inventory_revision ?? 1)) + 1;
                 $product->save();
 
-                StockMovement::query()->create([
-                    'product_id' => $product->id,
-                    'stock_location_id' => $location->id,
-                    'item_code_snapshot' => $product->item_code,
-                    'product_name_snapshot' => $product->name,
-                    'stock_bucket' => StockMovement::BUCKET_SELLABLE,
-                    'movement_type' => 'external_warehouse_adjustment',
-                    'quantity_delta' => $delta,
-                    'balance_before' => $aggregateBefore,
-                    'balance_after' => (int) $product->sellable_stock,
-                    'reference_type' => 'stock_location',
-                    'reference_id' => $location->id,
-                    'actor_id' => $actor->id,
-                    'notes' => $reason !== null && trim($reason) !== ''
-                        ? trim($reason)
-                        : "Qty {$location->label()} disesuaikan oleh {$actor->name}",
-                ]);
-
                 InventoryBroadcaster::dispatchAfterCommit(
                     $product->id,
                     (int) $product->inventory_revision,
                     'external_warehouse_adjustment',
                 );
             }
+
+            // Tambah/edit qty selalu tercatat log pergerakan,
+            // termasuk edit tanpa perubahan qty (delta 0).
+            StockMovement::query()->create([
+                'product_id' => $product->id,
+                'stock_location_id' => $location->id,
+                'from_stock_location_id' => $delta < 0 ? $location->id : null,
+                'to_stock_location_id' => $delta >= 0 ? $location->id : null,
+                'item_code_snapshot' => $product->item_code,
+                'product_name_snapshot' => $product->name,
+                'stock_bucket' => StockMovement::BUCKET_SELLABLE,
+                'movement_type' => 'external_warehouse_adjustment',
+                'quantity_delta' => $delta,
+                'balance_before' => $aggregateBefore,
+                'balance_after' => (int) $product->sellable_stock,
+                'location_balance_before' => $beforeQty,
+                'location_balance_after' => $quantityPieces,
+                'reserved_before' => (int) $row->reserved_pieces,
+                'reserved_after' => (int) $row->reserved_pieces,
+                'reference_type' => 'stock_location',
+                'reference_id' => $location->id,
+                'actor_id' => $actor->id,
+                'notes' => $reason !== null && trim($reason) !== ''
+                    ? trim($reason)
+                    : "Qty {$location->label()} disesuaikan oleh {$actor->name}",
+            ]);
 
             AuditLog::query()->create([
                 'store_id' => $actor->store_id,

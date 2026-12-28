@@ -469,9 +469,9 @@ class AdminDashboardTest extends TestCase
         $this->assertSame($saleB->id, $responseB->json('data.recent_sales.0.id'));
     }
 
-    public function test_sales_and_warehouse_are_rejected(): void
+    public function test_sales_and_legacy_warehouse_are_rejected(): void
     {
-        $warehouse = User::factory()->warehouse()->inStore($this->storeA)->create();
+        $warehouse = User::factory()->inStore($this->storeA)->create(['role' => 'warehouse']);
 
         $this->as($this->salesA)->getJson('/api/v1/admin/dashboard')->assertForbidden();
         $this->as($warehouse)->getJson('/api/v1/admin/dashboard')->assertForbidden();

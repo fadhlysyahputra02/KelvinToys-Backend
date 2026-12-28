@@ -16,7 +16,7 @@ use App\Http\Controllers\Api\V1\Admin\SalesController;
 use App\Http\Controllers\Api\V1\Admin\StockOperationController;
 use App\Http\Controllers\Api\V1\Admin\UnifiedProductController;
 use App\Http\Controllers\Api\V1\Admin\StockLocationController;
-use App\Http\Controllers\Api\V1\Admin\WarehouseUserController;
+use App\Http\Controllers\Api\V1\Admin\StockTransferController;
 use App\Http\Controllers\Api\V1\AdminGudang\AdminGudangProductController;
 use App\Http\Controllers\Api\V1\AppUpdateController;
 use App\Http\Controllers\Api\V1\AuthController;
@@ -31,9 +31,10 @@ use App\Http\Controllers\Api\V1\ProductController;
 use App\Http\Controllers\Api\V1\RecoveryController;
 use App\Http\Controllers\Api\V1\ReturnController;
 use App\Http\Controllers\Api\V1\SaleController;
+use App\Http\Controllers\Api\V1\StockMovementController;
 use App\Http\Controllers\Api\V1\Warehouse\WarehouseChecklistController;
-use App\Http\Controllers\Api\V1\Warehouse\WarehouseProductController;
 use App\Models\User;
+use App\Support\ApiResponse;
 use Illuminate\Support\Facades\Route;
 
 Route::prefix('v1')->group(function (): void {
@@ -98,7 +99,9 @@ Route::prefix('v1')->group(function (): void {
             Route::post('/restock', [AdminInventoryController::class, 'restock']);
             Route::get('/receipts', [AdminInventoryController::class, 'receipts']);
             Route::get('/receipts/{id}', [AdminInventoryController::class, 'showReceipt'])->whereNumber('id');
-            Route::get('/movements', [AdminInventoryController::class, 'movements']);
+            Route::get('/movements', [StockMovementController::class, 'index']);
+            Route::get('/transfers', [StockTransferController::class, 'index']);
+            Route::post('/transfers', [StockTransferController::class, 'store']);
 
             Route::prefix('operations')->group(function (): void {
                 Route::get('/', [StockOperationController::class, 'index']);
@@ -235,9 +238,9 @@ Route::prefix('v1')->group(function (): void {
             Route::delete('/{id}', [StockLocationController::class, 'destroy'])->whereNumber('id');
         });
 
-    // Akun karyawan multi-akses (sales/warehouse/admin_gudang dalam
-    // satu akun) dikelola admin utama toko yang sama. Endpoint akun
-    // sales/gudang lama di bawah tetap jalan untuk akun satu akses.
+    // Akun karyawan multi-akses (sales dan/atau admin_gudang dalam
+    // satu akun) dikelola admin utama toko yang sama. Role gudang
+    // lama (warehouse) sudah dihapus; akunnya menjadi admin_gudang.
     Route::prefix('admin/employees')
         ->middleware(['auth:sanctum', 'auth.session_valid', 'role:'.User::ROLE_ADMINISTRATOR, 'throttle:admin-sensitive'])
         ->group(function (): void {
@@ -248,20 +251,9 @@ Route::prefix('v1')->group(function (): void {
             Route::delete('/{id}', [EmployeeController::class, 'destroy'])->whereNumber('id');
         });
 
-    // Akun gudang dikelola admin toko yang sama (pola akun sales).
-    Route::prefix('admin/warehouse-users')
-        ->middleware(['auth:sanctum', 'auth.session_valid', 'role:'.User::ROLE_ADMINISTRATOR, 'throttle:admin-sensitive'])
-        ->group(function (): void {
-            Route::get('/', [WarehouseUserController::class, 'index']);
-            Route::post('/', [WarehouseUserController::class, 'store']);
-            Route::patch('/{id}', [WarehouseUserController::class, 'update'])->whereNumber('id');
-            Route::patch('/{id}/status', [WarehouseUserController::class, 'updateStatus'])->whereNumber('id');
-            Route::post('/{id}/reset-password', [WarehouseUserController::class, 'resetPassword'])->whereNumber('id');
-            Route::delete('/{id}', [WarehouseUserController::class, 'destroy'])->whereNumber('id');
-        });
-
     // Stok gudang luar untuk admin_gudang: tambah/hapus/edit qty di
-    // gudang luar tempat ia terikat saja (tanpa harga/modal).
+    // gudang luar tempat ia terikat saja (tanpa harga/modal). Belum
+    // terikat ditolak 403 ADMIN_GUDANG_LOCATION_REQUIRED.
     Route::prefix('admin-gudang/products')
         ->middleware(['auth:sanctum', 'auth.session_valid', 'role:'.User::ROLE_ADMIN_GUDANG, 'throttle:warehouse-actions'])
         ->group(function (): void {
@@ -272,31 +264,45 @@ Route::prefix('v1')->group(function (): void {
             Route::delete('/{id}', [AdminGudangProductController::class, 'destroy'])->whereNumber('id');
         });
 
-    // Barang gudang: lihat qty + sesuaikan qty saja (tanpa harga/modal).
-    Route::prefix('warehouse/products')
-        ->middleware(['auth:sanctum', 'auth.session_valid', 'role:'.User::ROLE_WAREHOUSE, 'throttle:warehouse-actions'])
+    // Role gudang lama (warehouse) sudah dihapus. Endpoint lamanya
+    // ditolak eksplisit 410 agar aplikasi lama mendapat pesan jelas,
+    // bukan 404 membingungkan; akun gudang lama sudah menjadi
+    // admin_gudang lewat migrasi dan dikelola lewat admin/employees.
+    Route::middleware(['auth:sanctum', 'auth.session_valid'])->any('/admin/warehouse-users/{any?}', fn () => ApiResponse::error(
+        'ROLE_WAREHOUSE_REMOVED',
+        'Role gudang lama sudah dihapus. Akun gudang kini admin_gudang dan dikelola lewat menu karyawan.',
+        410,
+    ))->where('any', '.*');
+    Route::middleware(['auth:sanctum', 'auth.session_valid'])->any('/warehouse/products/{any?}', fn () => ApiResponse::error(
+        'ROLE_WAREHOUSE_REMOVED',
+        'Role gudang lama sudah dihapus. Stok gudang luar dikelola admin_gudang lewat menu admin gudang, stok store oleh admin utama.',
+        410,
+    ))->where('any', '.*');
+
+    // Riwayat pergerakan stok admin_gudang: hanya gudang luarnya.
+    Route::prefix('admin-gudang')
+        ->middleware(['auth:sanctum', 'auth.session_valid', 'role:'.User::ROLE_ADMIN_GUDANG, 'throttle:warehouse-actions'])
         ->group(function (): void {
-            Route::get('/', [WarehouseProductController::class, 'index']);
-            Route::get('/{id}', [WarehouseProductController::class, 'show'])->whereNumber('id');
-            Route::post('/{id}/adjust-qty', [WarehouseProductController::class, 'adjustQty'])->whereNumber('id');
+            Route::get('/stock-movements', [StockMovementController::class, 'index']);
         });
 
-    // Checklist gudang: daftar/detail untuk gudang + admin (pantau),
-    // mutasi centang/selesai/buka lagi khusus gudang.
-    Route::prefix('warehouse/checklists')
-        ->middleware(['auth:sanctum', 'auth.session_valid', 'role:'.User::ROLE_WAREHOUSE.','.User::ROLE_ADMIN_GUDANG.','.User::ROLE_ADMINISTRATOR])
-        ->group(function (): void {
-            Route::get('/', [WarehouseChecklistController::class, 'index']);
-            Route::get('/{orderId}', [WarehouseChecklistController::class, 'show'])->whereNumber('orderId');
-
-            // Mutasi hanya gudang lokasi ambil terkait: warehouse =
-            // lokasi store, admin_gudang = gudang luarnya (ditegakkan
-            // WarehouseChecklistService per checklist lokasi).
-            Route::middleware(['role:'.User::ROLE_WAREHOUSE.','.User::ROLE_ADMIN_GUDANG, 'throttle:warehouse-actions'])->group(function (): void {
-                Route::patch('/{orderId}/items/{itemId}', [WarehouseChecklistController::class, 'updateItem'])
-                    ->whereNumber(['orderId', 'itemId']);
-                Route::post('/{orderId}/complete', [WarehouseChecklistController::class, 'complete'])->whereNumber('orderId');
-                Route::post('/{orderId}/reopen', [WarehouseChecklistController::class, 'reopen'])->whereNumber('orderId');
+    // Checklist pengambilan per lokasi: admin utama semua lokasi,
+    // admin_gudang hanya gudang luar yang ditugaskan kepadanya.
+    // Path kanonis /checklists; /warehouse/checklists dipertahankan
+    // sebagai alias kompatibilitas aplikasi terpasang dengan
+    // otorisasi yang sama (role warehouse lama tetap ditolak).
+    foreach (['checklists', 'warehouse/checklists'] as $checklistPrefix) {
+        Route::prefix($checklistPrefix)
+            ->middleware(['auth:sanctum', 'auth.session_valid', 'role:'.User::ROLE_ADMIN_GUDANG.','.User::ROLE_ADMINISTRATOR])
+            ->group(function (): void {
+                Route::get('/', [WarehouseChecklistController::class, 'index']);
+                Route::get('/{orderId}', [WarehouseChecklistController::class, 'show'])->whereNumber('orderId');
+                Route::middleware(['throttle:warehouse-actions'])->group(function (): void {
+                    Route::patch('/{orderId}/items/{itemId}', [WarehouseChecklistController::class, 'updateItem'])
+                        ->whereNumber(['orderId', 'itemId']);
+                    Route::post('/{orderId}/complete', [WarehouseChecklistController::class, 'complete'])->whereNumber('orderId');
+                    Route::post('/{orderId}/reopen', [WarehouseChecklistController::class, 'reopen'])->whereNumber('orderId');
+                });
             });
-        });
+    }
 });

@@ -3,8 +3,6 @@
 namespace App\Http\Controllers\Api\V1\Admin;
 
 use App\Http\Controllers\Controller;
-use App\Models\StockMovement;
-use App\Models\StockOperation;
 use App\Models\StockReceipt;
 use App\Models\StockReceiptItem;
 use App\Models\User;
@@ -88,58 +86,6 @@ class InventoryController extends Controller
 
         return ApiResponse::success([
             'receipt' => $receipt->toApiArray(includeItems: true),
-        ]);
-    }
-
-    public function movements(Request $request): JsonResponse
-    {
-        $validated = $request->validate([
-            'per_page' => ['nullable', 'integer', 'min:1', 'max:100'],
-            'product_id' => ['nullable', 'integer', 'min:1'],
-            'stock_bucket' => ['nullable', 'string', Rule::in([StockMovement::BUCKET_SELLABLE, StockMovement::BUCKET_UNSELLABLE])],
-            'movement_type' => ['nullable', 'string', Rule::in(array_merge([StockReceipt::TYPE_INITIAL_STOCK, StockReceipt::TYPE_RESTOCK, 'sale'], StockOperation::ALL_TYPES))],
-            'date_from' => ['nullable', 'date'],
-            'date_to' => ['nullable', 'date'],
-        ]);
-
-        $perPage = (int) ($validated['per_page'] ?? 25);
-
-        $query = StockMovement::query()
-            ->with(['product', 'actor'])
-            ->orderByDesc('id');
-
-        if (! empty($validated['product_id'])) {
-            $query->where('product_id', (int) $validated['product_id']);
-        }
-
-        if (! empty($validated['stock_bucket'])) {
-            $query->where('stock_bucket', $validated['stock_bucket']);
-        }
-
-        if (! empty($validated['movement_type'])) {
-            $query->where('movement_type', $validated['movement_type']);
-        }
-
-        if (! empty($validated['date_from'])) {
-            $query->whereDate('created_at', '>=', $validated['date_from']);
-        }
-
-        if (! empty($validated['date_to'])) {
-            $query->whereDate('created_at', '<=', $validated['date_to']);
-        }
-
-        $paginator = $query->paginate($perPage);
-
-        return ApiResponse::success([
-            'items' => collect($paginator->items())->map(
-                fn (StockMovement $movement): array => $movement->toApiArray()
-            )->all(),
-            'pagination' => [
-                'current_page' => $paginator->currentPage(),
-                'per_page' => $paginator->perPage(),
-                'total' => $paginator->total(),
-                'last_page' => $paginator->lastPage(),
-            ],
         ]);
     }
 

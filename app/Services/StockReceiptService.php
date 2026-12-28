@@ -358,7 +358,10 @@ class StockReceiptService
             $balanceAfter = $balanceBefore + $totalPieces;
 
             // Rincian lokasi ikut naik di lokasi tujuan (default store).
-            $this->stockLocations->ensureProductRows($product);
+            $locationRows = $this->stockLocations->ensureProductRows($product);
+            $locationRowBefore = $location !== null ? $locationRows->get((int) $location->id) : null;
+            $locationBalanceBefore = $locationRowBefore !== null ? (int) $locationRowBefore->quantity_pieces : 0;
+            $locationReservedBefore = $locationRowBefore !== null ? (int) $locationRowBefore->reserved_pieces : 0;
             if ($location !== null) {
                 $this->stockLocations->addQuantityToLocation($product, (int) $location->id, $totalPieces);
             }
@@ -404,6 +407,8 @@ class StockReceiptService
             StockMovement::query()->create([
                 'product_id' => $product->id,
                 'stock_location_id' => $location?->id,
+                'from_stock_location_id' => null,
+                'to_stock_location_id' => $location?->id,
                 'item_code_snapshot' => $product->item_code,
                 'product_name_snapshot' => $product->name,
                 'stock_bucket' => StockMovement::BUCKET_SELLABLE,
@@ -411,6 +416,10 @@ class StockReceiptService
                 'quantity_delta' => $totalPieces,
                 'balance_before' => $balanceBefore,
                 'balance_after' => $balanceAfter,
+                'location_balance_before' => $locationBalanceBefore,
+                'location_balance_after' => $locationBalanceBefore + $totalPieces,
+                'reserved_before' => $locationReservedBefore,
+                'reserved_after' => $locationReservedBefore,
                 'reference_type' => 'stock_receipt',
                 'reference_id' => $receipt->id,
                 'actor_id' => $actor->id,

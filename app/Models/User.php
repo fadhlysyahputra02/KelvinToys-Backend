@@ -21,23 +21,21 @@ class User extends Authenticatable
 
     public const ROLE_SALES = 'sales';
 
-    public const ROLE_WAREHOUSE = 'warehouse';
-
     /** Admin gudang luar: terikat satu stock_location type=external. */
     public const ROLE_ADMIN_GUDANG = 'admin_gudang';
 
     /**
      * Akses lapangan yang boleh digabung dalam satu akun karyawan,
      * sekaligus urutan kanonis payload `accesses` dan prioritas role
-     * utama (`users.role`): sales dulu, lalu warehouse, terakhir
-     * admin_gudang. Administrator tidak termasuk: admin utama tidak
-     * masuk pivot karyawan.
+     * utama (`users.role`): sales dulu, lalu admin_gudang. Role
+     * gudang lama (`warehouse`) sudah dihapus dan akunnya diubah
+     * menjadi admin_gudang lewat migrasi. Administrator tidak
+     * termasuk: admin utama tidak masuk pivot karyawan.
      *
      * @var list<string>
      */
     public const EMPLOYEE_ACCESSES = [
         self::ROLE_SALES,
-        self::ROLE_WAREHOUSE,
         self::ROLE_ADMIN_GUDANG,
     ];
 
@@ -242,11 +240,6 @@ class User extends Authenticatable
         return $this->hasAccess(self::ROLE_SALES);
     }
 
-    public function isWarehouse(): bool
-    {
-        return $this->hasAccess(self::ROLE_WAREHOUSE);
-    }
-
     public function isAdminGudang(): bool
     {
         return $this->hasAccess(self::ROLE_ADMIN_GUDANG);
@@ -285,6 +278,11 @@ class User extends Authenticatable
             'stock_location' => $this->stock_location_id !== null
                 ? $this->stockLocation?->toApiArray()
                 : null,
+            // Admin gudang hasil konversi gudang lama bisa belum
+            // terikat gudang luar; frontend menampilkan penugasan
+            // oleh admin utama dan backend menolak checklist/stok.
+            'admin_gudang_unbound' => $this->isAdminGudang()
+                && $this->stock_location_id === null,
             'created_at' => $this->created_at?->toIso8601String(),
             'updated_at' => $this->updated_at?->toIso8601String(),
         ];

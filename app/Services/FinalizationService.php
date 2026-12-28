@@ -11,7 +11,6 @@ use App\Models\Sale;
 use App\Models\SaleItem;
 use App\Models\SalePayment;
 use App\Models\OrderItemStockAllocation;
-use App\Models\StockMovement;
 use App\Models\StockReservation;
 use App\Models\User;
 use App\Models\WarehouseChecklist;
@@ -66,7 +65,11 @@ class FinalizationService
     }
 
     /**
-     * Atomically finalize a confirmed order into a Sale with line discounts, cost snapshots, payment, and stock deduction.
+     * Atomically finalize a confirmed order into a Sale with line
+     * discounts, cost snapshots, and payment. Finalisasi TIDAK
+     * mengurangi stok fisik/reservasi: pengurangan hanya terjadi saat
+     * checklist lokasi lengkap (sebelum atau sesudah finalisasi,
+     * tepat sekali), sehingga invoice tidak pernah mengurangi dobel.
      *
      * @param  array<string, mixed>  $data
      * @return array<string, mixed>
@@ -234,10 +237,24 @@ class FinalizationService
                     return $paymentEval;
                 }
 
-                // Verify active reservations & balances match every order item
+                // Verify active reservations & balances match every
+                // order item. Saldo yang wajib masih tertahan hanya
+                // bagian yang BELUM terkurangi checklist: bagian yang
+                // checklist lokasinya sudah lengkap sudah mengurangi
+                // sellable+reserved, jadi menuntut saldo penuh akan
+                // menolak finalisasi yang sah (dan mengurangi dobel).
                 $activeReservationsByItem = $order->reservations
                     ->where('status', StockReservation::STATUS_ACTIVE)
                     ->keyBy('order_item_id');
+
+                $remainingByProduct = OrderItemStockAllocation::withoutGlobalScopes()
+                    ->where('order_id', $order->id)
+                    ->where('status', OrderItemStockAllocation::STATUS_RESERVED)
+                    ->get()
+                    ->groupBy('product_id')
+                    ->map(fn (Collection $group): int => (int) $group->sum(
+                        fn (OrderItemStockAllocation $allocation): int => $allocation->remainingDeductionPieces()
+                    ));
 
                 foreach ($order->items as $item) {
                     /** @var StockReservation|null $reservation */
@@ -252,10 +269,15 @@ class FinalizationService
 
                     /** @var Product|null $product */
                     $product = $products->get($item->product_id);
+                    // Tanpa alokasi (data manual lama) seluruh qty
+                    // dianggap belum terkurangi.
+                    $remaining = $remainingByProduct->has($item->product_id)
+                        ? (int) $remainingByProduct->get($item->product_id)
+                        : (int) $item->total_pieces;
                     if (
                         $product === null
-                        || (int) $product->sellable_stock < (int) $item->total_pieces
-                        || (int) $product->reserved_stock < (int) $item->total_pieces
+                        || (int) $product->sellable_stock < $remaining
+                        || (int) $product->reserved_stock < $remaining
                     ) {
                         return $this->error(
                             'INSUFFICIENT_STOCK',
@@ -324,20 +346,12 @@ class FinalizationService
                     'recorded_by' => $actor->id,
                 ]);
 
-                $stockTransitions = [];
-
+                // Stok fisik dan reservasi TIDAK berubah di sini.
+                // Reservasi order ditandai fulfilled sebagai dokumen
+                // penjualan, tetapi reservasi per lokasi tetap
+                // menahan ketersediaan sampai checklist lokasi itu
+                // lengkap dan mengurangi stok tepat sekali.
                 foreach ($order->items as $item) {
-                    /** @var Product $product */
-                    $product = $products->get($item->product_id);
-                    $sellableBefore = (int) $product->sellable_stock;
-                    $sellableAfter = $sellableBefore - (int) $item->total_pieces;
-                    $stockTransitions[] = [$product, $sellableBefore, $sellableAfter];
-
-                    $product->sellable_stock = $sellableAfter;
-                    $product->reserved_stock = ((int) $product->reserved_stock) - (int) $item->total_pieces;
-                    $product->inventory_revision = ((int) ($product->inventory_revision ?? 1)) + 1;
-                    $product->save();
-
                     /** @var StockReservation $reservation */
                     $reservation = $activeReservationsByItem->get($item->id);
                     $reservation->status = StockReservation::STATUS_FULFILLED;
@@ -345,32 +359,11 @@ class FinalizationService
                     $reservation->released_by = $actor->id;
                     $reservation->release_reason = 'Finalisasi penjualan '.$sale->sale_number;
                     $reservation->save();
-
-                    StockMovement::query()->create([
-                        'product_id' => $product->id,
-                        'item_code_snapshot' => $product->item_code,
-                        'product_name_snapshot' => $product->name,
-                        'stock_bucket' => StockMovement::BUCKET_SELLABLE,
-                        'movement_type' => 'sale',
-                        'quantity_delta' => -((int) $item->total_pieces),
-                        'balance_before' => $sellableBefore,
-                        'balance_after' => $sellableAfter,
-                        'reference_type' => 'sale',
-                        'reference_id' => $sale->id,
-                        'actor_id' => $actor->id,
-                        'notes' => 'Penjualan '.$sale->sale_number,
-                    ]);
-
-                    InventoryBroadcaster::dispatchAfterCommit(
-                        $product->id,
-                        (int) $product->inventory_revision,
-                        'order_finalized',
-                    );
                 }
 
-                // Stok fisik + reservasi tiap lokasi asal alokasi
-                // berkurang; alokasi menjadi consumed untuk retur.
-                $this->stockLocations->consumeOrderAllocations((int) $order->id);
+                // Alokasi menjadi consumed untuk retur, tanpa
+                // mengurangi stok lokasi/agregat.
+                $this->stockLocations->finalizeOrderAllocations((int) $order->id);
 
                 $order->status = Order::STATUS_FINALIZED;
                 $order->finalized_at = $now;
@@ -406,7 +399,21 @@ class FinalizationService
                 ]);
 
                 $sale->load(['salesOwner', 'finalizer', 'items']);
-                $this->notifyFinalized($order, $sale, $actor, $stockTransitions);
+                $this->notifyFinalized($order, $sale, $actor);
+
+                // Stok fisik/reservasi tidak berubah saat finalize,
+                // tetapi klien tetap perlu menyegarkan status order.
+                foreach ($order->items as $item) {
+                    $product = Product::withoutGlobalScopes()->find($item->product_id);
+                    if ($product !== null) {
+                        InventoryBroadcaster::dispatchAfterCommit(
+                            (int) $product->id,
+                            (int) $product->inventory_revision,
+                            'order_finalized',
+                            $order->store_id !== null ? (int) $order->store_id : null,
+                        );
+                    }
+                }
 
                 return [
                     'sale' => $sale,
@@ -441,14 +448,11 @@ class FinalizationService
     /**
      * Notifikasi setelah finalisasi:
      * - sales pemilik: pesanannya sudah menjadi penjualan final;
-     * - admin (termasuk pelaku, karena ini peringatan stok toko):
-     *   stok sellable yang baru saja melewati ambang menipis/habis.
-     *   Hanya transisi yang dinotifikasi agar tidak spam setiap
-     *   penjualan saat stok memang sudah rendah.
-     *
-     * @param  list<array{0: Product, 1: int, 2: int}>  $stockTransitions
+     * Peringatan stok menipis/habis tidak lagi dari sini: stok hanya
+     * berkurang saat checklist lengkap, dan transisi ambangnya
+     * dinotifikasi WarehouseChecklistService.
      */
-    private function notifyFinalized(Order $order, Sale $sale, User $actor, array $stockTransitions): void
+    private function notifyFinalized(Order $order, Sale $sale, User $actor): void
     {
         $ownerPrefix = $order->owner?->isAdministrator() ? '/admin' : '/sales';
 
@@ -491,7 +495,7 @@ class FinalizationService
             ->all();
         $pendingLocationIds = array_values(array_diff($involvedLocationIds, $completedLocationIds));
         if ($involvedLocationIds === [] || $pendingLocationIds !== []) {
-            $this->notifications->notifyWarehouseLocationUsers(
+            $this->notifications->notifyChecklistLocationUsers(
                 storeId: (int) $order->store_id,
                 exceptUserId: (int) $actor->id,
                 type: 'warehouse_checklist.ready',
@@ -507,34 +511,6 @@ class FinalizationService
             );
         }
 
-        foreach ($stockTransitions as [$product, $before, $after]) {
-            $threshold = AppNotificationService::LOW_STOCK_THRESHOLD;
-
-            if ($before > 0 && $after <= 0) {
-                $type = 'stock.empty';
-                $title = 'Stok barang habis';
-                $body = "Stok {$product->name} ({$product->item_code}) habis setelah penjualan {$sale->sale_number}.";
-            } elseif ($before > $threshold && $after <= $threshold) {
-                $type = 'stock.low';
-                $title = 'Stok barang menipis';
-                $body = "Stok {$product->name} ({$product->item_code}) tersisa {$after} pcs "
-                    ."setelah penjualan {$sale->sale_number}.";
-            } else {
-                continue;
-            }
-
-            $this->notifications->notifyAdmins(
-                storeId: (int) $order->store_id,
-                exceptUserId: null,
-                type: $type,
-                title: $title,
-                body: $body,
-                targetType: 'product',
-                targetId: (int) $product->id,
-                targetPath: "/admin/barang/{$product->id}",
-                dedupeKey: "stock:{$product->id}:{$type}:sale:{$sale->id}",
-            );
-        }
     }
 
     /**

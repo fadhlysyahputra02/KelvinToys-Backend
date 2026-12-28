@@ -9,14 +9,14 @@ Dokumen ini menjadi acuan resmi untuk tahap implementasi berikutnya. **Tahap 1 b
 
 ## 2. Role & Hak Akses
 
-- Terdapat tiga role: **`administrator`**, **`sales`**, dan **`warehouse`** (gudang). Semua terikat satu toko (`store_id`).
+- Terdapat tiga role: **`administrator`** (admin utama), **`sales`**, dan **`admin_gudang`**. Role gudang lama (`warehouse`) dihapus; akun lamanya dimigrasi menjadi `admin_gudang`. Semua terikat satu toko (`store_id`).
 - **`administrator`** memiliki akses pengelolaan:
   - Barang (produk)
   - Modal (HPP / harga beli)
   - Harga jual
   - Master customer
   - Stok
-  - Akun sales dan akun gudang
+  - Akun karyawan (sales dan/atau admin gudang)
   - Pesanan
   - Pembayaran
   - Retur
@@ -25,11 +25,10 @@ Dokumen ini menjadi acuan resmi untuk tahap implementasi berikutnya. **Tahap 1 b
   - **Tidak boleh** melihat modal, mengubah barang/harga, atau mengelola stok.
   - **Hanya boleh** mengakses detail pesanan milik sendiri.
   - **Boleh** melihat informasi booking stok berupa **nama sales** dan **jumlah**, tanpa memperoleh detail pesanan sales lain.
-- **`warehouse`** (gudang):
-  - **Hanya boleh** melihat qty barang aktif dan menyesuaikan qty fisik (layak jual/tidak layak jual) dengan alasan wajib; penyesuaian tercatat sebagai `stock_adjustment` + audit dan admin dinotifikasi. Qty layak jual tidak boleh di bawah reservasi + hold aktif.
-  - **Tidak boleh** mengubah nama/kode/harga/modal/status/isi dus, menambah/menghapus barang, dan tidak melihat harga jual maupun modal.
-  - **Tidak boleh** mengakses pesanan, penjualan, pelanggan, retur, laporan, atau pengelolaan pengguna.
-  - Mengerjakan **checklist pengambilan barang** untuk pesanan `confirmed` (terkonfirmasi) dan `finalized` (final/lunas) yang belum selesai: centang per item, tandai selesai hanya bila semua item tercentang, boleh membuka lagi. Draft/`cancelled` tidak masuk checklist. Admin hanya memantau status checklist. Revisi pesanan yang mengubah qty/satuan mereset centang item terkait dan membuka kembali checklist yang sudah selesai.
+- **`admin_gudang`**:
+  - Mengelola qty stok gudang luar yang ditugaskan kepadanya (tambah/edit/hapus qty, tanpa harga) dan mengerjakan **checklist pengambilan barang** alokasi gudang itu untuk pesanan `confirmed`/`finalized`. Admin utama mengerjakan checklist semua lokasi termasuk store. Draft/`cancelled` tidak masuk checklist. Revisi pesanan yang mengubah qty/satuan mereset centang item terkait dan membuka kembali checklist yang sudah selesai.
+  - Stok fisik tiap lokasi hanya berkurang setelah checklist lokasi itu lengkap terkonfirmasi (tepat sekali); sebelum lengkap reservasi mencegah oversell dan finalisasi tidak mengurangi stok.
+  - Akun hasil migrasi yang belum terikat gudang luar tidak bisa checklist/stok sampai admin utama menugaskan.
 
 ## 3. Desain Autentikasi & Sesi (Untuk Tahap Berikutnya)
 
@@ -37,7 +36,7 @@ Dokumen ini menjadi acuan resmi untuk tahap implementasi berikutnya. **Tahap 1 b
 - Desain autentikasi harus mendukung **Flutter Android** dan **Flutter Web (browser)** secara aman:
   - Token-based authentication (mis. Laravel Sanctum personal access tokens untuk mobile dan/atau cookie + CSRF atau bearer token yang aman untuk web) dengan HTTPS pada produksi dan penyimpanan token aman di klien.
   - Kebijakan sesi per role:
-    - **`sales`** dan **`warehouse`**: hanya boleh memiliki **satu sesi aktif**; login di perangkat lain **ditolak** (`409 SALES_ALREADY_LOGGED_IN` untuk sales, `409 ACCOUNT_ALREADY_LOGGED_IN` untuk gudang) sampai perangkat utama logout atau sesinya kedaluwarsa (token mobile maks. `SANCTUM_TOKEN_EXPIRATION`, sesi Web maks. `SESSION_LIFETIME` tanpa aktivitas). Reset password/penonaktifan oleh admin mencabut sesi dan membebaskan kunci.
+    - **`sales`** dan **`admin_gudang`**: hanya boleh memiliki **satu sesi aktif**; login di perangkat lain **ditolak** (`409 SALES_ALREADY_LOGGED_IN` untuk sales, `409 ACCOUNT_ALREADY_LOGGED_IN` untuk admin gudang) sampai perangkat utama logout atau sesinya kedaluwarsa (token mobile maks. `SANCTUM_TOKEN_EXPIRATION`, sesi Web maks. `SESSION_LIFETIME` tanpa aktivitas). Reset password/penonaktifan oleh admin mencabut sesi dan membebaskan kunci.
     - **`administrator`**: dapat memiliki **beberapa sesi aktif** sekaligus.
 
 ## 4. Produk, Satuan, & Harga (Diimplementasikan pada Tahap 3A)

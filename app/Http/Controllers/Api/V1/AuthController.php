@@ -332,7 +332,6 @@ class AuthController extends Controller
     private function alreadyLoggedIn(string $role): JsonResponse
     {
         $label = match ($role) {
-            User::ROLE_WAREHOUSE => 'gudang',
             User::ROLE_ADMIN_GUDANG => 'admin gudang',
             default => 'sales',
         };

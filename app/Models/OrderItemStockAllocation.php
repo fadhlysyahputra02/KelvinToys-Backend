@@ -12,9 +12,13 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
  *
  * Siklus status: held (hold draft) -> reserved (pesanan confirmed) ->
  * consumed (finalized/terjual); held/reserved -> released/expired bila
- * pesanan dibatalkan/direvisi/hold kedaluwarsa. returned_pieces mencatat
- * berapa qty consumed yang sudah kembali lewat retur terinspeksi
- * sellable, agar retur berikutnya lanjut ke alokasi asal berikutnya.
+ * pesanan dibatalkan/direvisi/hold kedaluwarsa. Finalisasi TIDAK
+ * mengurangi stok fisik: pengurangan terjadi saat checklist lokasi
+ * alokasi ini lengkap, dicatat di deducted_pieces (tepat sekali).
+ * returned_pieces mencatat qty retur terinspeksi sellable yang sudah
+ * ditangani terhadap alokasi ini; return_offset_pieces bagian retur
+ * yang kembali sebelum checklist lengkap (reservasi dilepas tanpa
+ * menambah stok fisik, checklist tidak mengurangi bagian itu).
  */
 class OrderItemStockAllocation extends Model
 {
@@ -43,6 +47,10 @@ class OrderItemStockAllocation extends Model
         'location_type_snapshot',
         'quantity_pieces',
         'returned_pieces',
+        'deducted_pieces',
+        'return_offset_pieces',
+        'deducted_at',
+        'deducted_by',
         'status',
     ];
 
@@ -57,6 +65,10 @@ class OrderItemStockAllocation extends Model
             'stock_location_id' => 'integer',
             'quantity_pieces' => 'integer',
             'returned_pieces' => 'integer',
+            'deducted_pieces' => 'integer',
+            'return_offset_pieces' => 'integer',
+            'deducted_by' => 'integer',
+            'deducted_at' => 'datetime',
         ];
     }
 
@@ -85,6 +97,17 @@ class OrderItemStockAllocation extends Model
         return $this->belongsTo(StockLocation::class);
     }
 
+    /**
+     * Qty yang masih harus berkurang dari stok fisik lokasi ini saat
+     * checklist lengkap (belum terkurangi dan belum ter-offset retur).
+     */
+    public function remainingDeductionPieces(): int
+    {
+        return max(0, (int) $this->quantity_pieces
+            - (int) $this->deducted_pieces
+            - (int) $this->return_offset_pieces);
+    }
+
     public function scopeActiveHold(Builder $query): Builder
     {
         return $query->where('status', self::STATUS_HELD);
@@ -109,6 +132,12 @@ class OrderItemStockAllocation extends Model
             ),
             'quantity_pieces' => (int) $this->quantity_pieces,
             'returned_pieces' => (int) $this->returned_pieces,
+            'deducted_pieces' => (int) $this->deducted_pieces,
+            'return_offset_pieces' => (int) $this->return_offset_pieces,
+            'remaining_deduction_pieces' => $this->remainingDeductionPieces(),
+            'stock_deducted' => $this->remainingDeductionPieces() === 0
+                && ((int) $this->deducted_pieces > 0 || (int) $this->return_offset_pieces > 0),
+            'deducted_at' => $this->deducted_at?->toIso8601String(),
             'status' => $this->status,
         ];
     }

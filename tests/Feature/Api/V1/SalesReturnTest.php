@@ -167,7 +167,8 @@ class SalesReturnTest extends TestCase
 
         // Pending inspection must NOT increase sellable/available stock
         $product->refresh();
-        $this->assertSame(27, $product->sellable_stock);
+        // Fisik belum berkurang sebelum checklist; tersedia 30-3 reservasi.
+        $this->assertSame(30, $product->sellable_stock);
         $this->assertSame(1, $product->return_pending_inspection_stock);
         $this->assertSame(27, $product->availableStock());
 
@@ -318,7 +319,10 @@ class SalesReturnTest extends TestCase
         });
 
         $product->refresh();
-        $this->assertSame(17, $product->sellable_stock); // 20 - 5 + 2
+        // Retur sellable sebelum checklist = offset: fisik tetap 20,
+        // tersedia 20 - 3 reservasi tersisa = 17.
+        $this->assertSame(20, $product->sellable_stock);
+        $this->assertSame(17, $product->availableStock());
         $this->assertSame(1, $product->unsellable_stock);
         $this->assertSame(2, $product->return_pending_inspection_stock);
 

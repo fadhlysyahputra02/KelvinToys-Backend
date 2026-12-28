@@ -251,3 +251,38 @@ barang meski masih ada stok dan riwayat transaksi:
   `error.message` apa adanya ke admin).
 - Retur baru untuk barang yang sudah di-hard-delete ditolak 422
   `PRODUCT_DELETED`; riwayat penjualannya tetap bisa dilihat.
+
+## Role gudang lama dihapus, checklist deduction, transfer, riwayat
+
+- Role tinggal `administrator`/`admin_gudang`/`sales`; checklist
+  akses karyawan hanya Sales + Admin Gudang. Endpoint
+  `/admin/warehouse-users/*` dan `/warehouse/products/*` → `410
+  ROLE_WAREHOUSE_REMOVED`. Akun gudang lama hasil migrasi menjadi
+  `admin_gudang` (gudang luar aktif pertama) atau belum terikat
+  (`admin_gudang_unbound: true`, `403
+  ADMIN_GUDANG_LOCATION_REQUIRED`) sampai admin utama menugaskan
+  lewat `PATCH /admin/employees/{id}` `{stock_location_id}`.
+- Checklist kanonis `/checklists/...` (alias
+  `/warehouse/checklists/...` tetap jalan): admin utama semua
+  lokasi, admin_gudang hanya gudangnya. Complete/reopen admin
+  multi-lokasi wajib `stock_location_id` (`422
+  CHECKLIST_LOCATION_REQUIRED`). Grup: `can_mutate`,
+  `stock_deducted(_at/_by)`; complete mengembalikan
+  `data.stock_deduction{deducted_pieces, already_deducted,
+  movements[]}`.
+- Stok fisik per lokasi hanya berkurang setelah checklist lokasi
+  itu lengkap, tepat sekali; sebelum itu reservasi menahan
+  ketersediaan (payload: `physical_pieces` vs `available_pieces`).
+  Finalize tidak mengurangi stok. Cancel/revisi sebelum lengkap
+  melepas reservasi; sesudah lengkap restock. Retur sellable
+  sebelum checklist = return offset (fisik tidak menggelembung).
+- Realtime: `warehouse_checklist.changed` di
+  `private-store.{storeId}.checklists.updates` dan
+  `private-store.{storeId}.checklists.order.{orderId}`; payload
+  ringkasan grup lokasi tanpa `can_mutate`.
+- Transfer admin utama: `GET/POST /admin/inventory/transfers`
+  (`product_id`, `to_stock_location_id`, `quantity_pieces`,
+  `reason`, `idempotency_key?`).
+- Riwayat: `GET /admin/inventory/movements` (admin, filter
+  lokasi/item/tipe/referensi/tanggal) dan
+  `GET /admin-gudang/stock-movements` (hanya gudang terikat).
