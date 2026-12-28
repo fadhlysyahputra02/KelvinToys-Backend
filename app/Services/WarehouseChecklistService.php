@@ -50,7 +50,10 @@ class WarehouseChecklistService
 
     /**
      * Lokasi yang boleh dilihat aktor: admin semua lokasi store-nya,
-     * warehouse hanya lokasi store, admin_gudang hanya gudang luarnya.
+     * warehouse lokasi store, admin_gudang gudang luarnya. Akun
+     * multi-akses warehouse+admin_gudang melihat (dan boleh
+     * memutasi) kedua lokasi itu; akses sales saja tidak memberi
+     * lokasi checklist.
      *
      * @return list<int>|null null = semua lokasi
      */
@@ -59,14 +62,16 @@ class WarehouseChecklistService
         if ($actor->isAdministrator()) {
             return null;
         }
+
+        $locationIds = [];
         if ($actor->isWarehouse()) {
-            return [(int) $this->stockLocations->ensureStoreLocation((int) $actor->store_id)->id];
+            $locationIds[] = (int) $this->stockLocations->ensureStoreLocation((int) $actor->store_id)->id;
         }
         if ($actor->isAdminGudang() && $actor->stock_location_id !== null) {
-            return [(int) $actor->stock_location_id];
+            $locationIds[] = (int) $actor->stock_location_id;
         }
 
-        return [];
+        return array_values(array_unique($locationIds));
     }
 
     public function canMutateLocation(User $actor, int $locationId): bool

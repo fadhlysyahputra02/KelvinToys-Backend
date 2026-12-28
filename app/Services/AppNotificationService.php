@@ -191,16 +191,20 @@ class AppNotificationService
                 ->all()
             : array_values(array_diff($locationIds, $storeLocationIds));
 
+        // Penerima berdasarkan akses, bukan role utama: akun
+        // multi-akses sales+warehouse tetap menerima notifikasi
+        // gudang store, sales+admin_gudang menerima notifikasi
+        // gudang luarnya. withAccess mencakup fallback role legacy.
         $recipients = User::query()
             ->where('store_id', $storeId)
             ->where('is_active', true)
             ->where(function ($query) use ($includeStoreWarehouse, $externalLocationIds): void {
                 if ($includeStoreWarehouse) {
-                    $query->orWhere('role', User::ROLE_WAREHOUSE);
+                    $query->orWhere(fn ($q) => $q->withAccess(User::ROLE_WAREHOUSE));
                 }
                 if ($externalLocationIds !== []) {
                     $query->orWhere(function ($q) use ($externalLocationIds): void {
-                        $q->where('role', User::ROLE_ADMIN_GUDANG)
+                        $q->withAccess(User::ROLE_ADMIN_GUDANG)
                             ->whereIn('stock_location_id', $externalLocationIds);
                     });
                 }
@@ -234,7 +238,11 @@ class AppNotificationService
     ): Collection {
         $recipients = User::query()
             ->where('store_id', $storeId)
-            ->where('role', $role)
+            ->when(
+                in_array($role, User::EMPLOYEE_ACCESSES, true),
+                fn ($query) => $query->withAccess($role),
+                fn ($query) => $query->where('role', $role),
+            )
             ->where('is_active', true)
             ->when($exceptUserId !== null, fn ($query) => $query->where('id', '!=', $exceptUserId))
             ->orderBy('id')

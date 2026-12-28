@@ -66,6 +66,56 @@ DELETE /admin/warehouse-users/{id}
   perangkat).
 - Mengubah role/ikatan gudang mencabut sesi aktif akun itu.
 
+## Akun karyawan multi-akses (admin utama)
+
+Satu akun karyawan boleh memegang kombinasi akses `sales`,
+`warehouse` (gudang lama/lokasi store), dan `admin_gudang` (gudang
+luar) sekaligus. Payload user di semua endpoint (termasuk
+`GET /auth/me` dan response login) kini menyertakan:
+
+- `accesses`: array string subset `["sales","warehouse","admin_gudang"]`
+  urut kanonis itu (administrator: `[]`).
+- `role`: role utama untuk kompatibilitas aplikasi lama, prioritas
+  `sales` > `warehouse` > `admin_gudang`.
+- `stock_location_id` / `stock_location`: hanya terisi bila akses
+  `admin_gudang` ikut; selain itu `null`.
+
+Kelola lewat endpoint baru (admin utama, store sendiri saja):
+
+```
+GET    /admin/employees?search=&is_active=&access=&stock_location_id=&per_page=
+POST   /admin/employees   {name, username, password, accesses:[...], stock_location_id?}
+PATCH  /admin/employees/{id}  {name?, username?, accesses?, stock_location_id?, is_active?}
+POST   /admin/employees/{id}/reset-password  {password}
+DELETE /admin/employees/{id}
+```
+
+- `accesses` wajib minimal satu. `admin_gudang` dicentang wajib
+  `stock_location_id` gudang luar aktif milik store sendiri
+  (422 `STOCK_LOCATION_REQUIRED` / `STOCK_LOCATION_INVALID`); tanpa
+  `admin_gudang`, `stock_location_id` diabaikan dan disimpan `null`.
+- Daftar `data.items` + `data.pagination` sama seperti endpoint user
+  lama. DELETE mengikuti pola lama: berriwayat (dari akses mana pun)
+  hanya dinonaktifkan + sesi dicabut (`data.result:"deactivated"`),
+  tanpa riwayat dihapus permanen (`data.result:"deleted"`).
+- Otorisasi per akses: sales+warehouse bisa endpoint sales (dengan
+  harga) dan gudang (qty saja); sales+admin_gudang bisa sales dan
+  stok gudang luarnya saja (qty saja, tanpa harga di endpoint
+  admin-gudang); warehouse saja tetap tanpa harga; admin_gudang saja
+  hanya gudangnya. Checklist warehouse+admin_gudang melihat dua
+  kelompok lokasi; complete/reopen akun dua lokasi gudang wajib
+  mengirim `stock_location_id` kelompoknya.
+- Mengubah/mencabut akses TIDAK mencabut sesi: request berikutnya ke
+  endpoint akses yang dicabut langsung `403`, akses lain tetap
+  jalan. Frontend muat ulang `GET /auth/me` agar menu mengikuti
+  `accesses` terbaru. Menonaktifkan/reset password/hapus tetap
+  mencabut seluruh sesi. Login karyawan tetap terkunci satu
+  perangkat.
+- Endpoint lama `admin/sales` dan `admin/warehouse-users` tetap
+  jalan dan kini juga mengenali akun multi-akses yang memegang akses
+  terkait (mengubah role gudang di jalur lama mempertahankan akses
+  sales-nya).
+
 ## Stok gudang luar (admin_gudang)
 
 ```
@@ -168,7 +218,8 @@ POST  /warehouse/checklists/{orderId}/reopen          {stock_location_id?}
 ```
 
 - Akses: `warehouse` hanya kelompok store, `admin_gudang` hanya
-  kelompok gudang luarnya, admin semua kelompok. Pesanan tanpa
+  kelompok gudang luarnya, akun multi-akses warehouse+admin_gudang
+  kedua kelompok itu, admin semua kelompok. Pesanan tanpa
   alokasi di lokasi aktor tidak muncul di daftar dan detailnya 404.
 - Detail: `data.checklist_detail.groups[]` =
   `{location:{id,name,type,label}, checklist:{id,location,status,

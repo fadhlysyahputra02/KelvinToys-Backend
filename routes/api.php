@@ -4,6 +4,7 @@ use App\Http\Controllers\Api\V1\Admin\AdminDashboardController;
 use App\Http\Controllers\Api\V1\Admin\AdminReportController;
 use App\Http\Controllers\Api\V1\Admin\AdminReturnController;
 use App\Http\Controllers\Api\V1\Admin\CustomerController as AdminCustomerController;
+use App\Http\Controllers\Api\V1\Admin\EmployeeController;
 use App\Http\Controllers\Api\V1\Admin\InventoryController as AdminInventoryController;
 use App\Http\Controllers\Api\V1\Admin\InvoiceController as AdminInvoiceController;
 use App\Http\Controllers\Api\V1\Admin\OrderController as AdminOrderController;
@@ -232,6 +233,19 @@ Route::prefix('v1')->group(function (): void {
             Route::post('/', [StockLocationController::class, 'store']);
             Route::patch('/{id}', [StockLocationController::class, 'update'])->whereNumber('id');
             Route::delete('/{id}', [StockLocationController::class, 'destroy'])->whereNumber('id');
+        });
+
+    // Akun karyawan multi-akses (sales/warehouse/admin_gudang dalam
+    // satu akun) dikelola admin utama toko yang sama. Endpoint akun
+    // sales/gudang lama di bawah tetap jalan untuk akun satu akses.
+    Route::prefix('admin/employees')
+        ->middleware(['auth:sanctum', 'auth.session_valid', 'role:'.User::ROLE_ADMINISTRATOR, 'throttle:admin-sensitive'])
+        ->group(function (): void {
+            Route::get('/', [EmployeeController::class, 'index']);
+            Route::post('/', [EmployeeController::class, 'store']);
+            Route::patch('/{id}', [EmployeeController::class, 'update'])->whereNumber('id');
+            Route::post('/{id}/reset-password', [EmployeeController::class, 'resetPassword'])->whereNumber('id');
+            Route::delete('/{id}', [EmployeeController::class, 'destroy'])->whereNumber('id');
         });
 
     // Akun gudang dikelola admin toko yang sama (pola akun sales).
