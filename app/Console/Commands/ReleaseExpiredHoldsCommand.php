@@ -2,6 +2,7 @@
 
 namespace App\Console\Commands;
 
+use App\Models\OrderItemStockAllocation;
 use App\Models\Product;
 use App\Models\StockHold;
 use App\Support\InventoryBroadcaster;
@@ -38,6 +39,13 @@ class ReleaseExpiredHoldsCommand extends Command
                 ->lockForUpdate()
                 ->get()
                 ->keyBy('id');
+
+            // Alokasi lokasi hold yang kedaluwarsa ikut expired agar
+            // qty-nya kembali tersedia di lokasi asal.
+            OrderItemStockAllocation::withoutGlobalScopes()
+                ->whereIn('stock_hold_id', $expiredHolds->pluck('id')->all())
+                ->where('status', OrderItemStockAllocation::STATUS_HELD)
+                ->update(['status' => OrderItemStockAllocation::STATUS_EXPIRED]);
 
             foreach ($expiredHolds as $hold) {
                 $hold->status = StockHold::STATUS_EXPIRED;

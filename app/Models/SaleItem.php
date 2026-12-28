@@ -67,7 +67,7 @@ class SaleItem extends Model
         $data = [
             'id' => $this->id,
             'order_item_id' => (int) $this->order_item_id,
-            'product_id' => (int) $this->product_id,
+            'product_id' => $this->product_id !== null ? (int) $this->product_id : null,
             'item_code_snapshot' => $this->item_code_snapshot,
             'product_name_snapshot' => $this->product_name_snapshot,
             'input_quantity' => (int) $this->input_quantity,

@@ -79,7 +79,7 @@ class SalesReturnItem extends Model
         $data = [
             'id' => $this->id,
             'sale_item_id' => (int) $this->sale_item_id,
-            'product_id' => (int) $this->product_id,
+            'product_id' => $this->product_id !== null ? (int) $this->product_id : null,
             'item_code_snapshot' => $this->item_code_snapshot,
             'product_name_snapshot' => $this->product_name_snapshot,
             'sold_pieces' => (int) $this->sold_pieces,

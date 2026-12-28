@@ -59,6 +59,14 @@ class UserFactory extends Factory
         ]);
     }
 
+    public function adminGudang(?int $stockLocationId = null): static
+    {
+        return $this->state(fn (array $attributes) => [
+            'role' => User::ROLE_ADMIN_GUDANG,
+            'stock_location_id' => $stockLocationId,
+        ]);
+    }
+
     public function inStore(Store $store): static
     {
         return $this->state(fn (array $attributes) => [

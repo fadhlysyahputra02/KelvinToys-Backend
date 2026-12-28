@@ -20,6 +20,7 @@ class WarehouseChecklist extends Model
     protected $fillable = [
         'store_id',
         'order_id',
+        'stock_location_id',
         'status',
         'completed_by',
         'completed_at',
@@ -29,6 +30,7 @@ class WarehouseChecklist extends Model
     {
         return [
             'order_id' => 'integer',
+            'stock_location_id' => 'integer',
             'completed_by' => 'integer',
             'completed_at' => 'datetime',
         ];
@@ -37,6 +39,11 @@ class WarehouseChecklist extends Model
     public function order(): BelongsTo
     {
         return $this->belongsTo(Order::class);
+    }
+
+    public function stockLocation(): BelongsTo
+    {
+        return $this->belongsTo(StockLocation::class);
     }
 
     public function items(): HasMany

@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api\V1\Admin;
 
 use App\Http\Controllers\Controller;
 use App\Models\AuditLog;
+use App\Models\StockLocation;
 use App\Models\User;
 use App\Services\AppNotificationService;
 use App\Services\SalesLoginLockService;
@@ -48,6 +49,8 @@ class WarehouseUserController extends Controller
             'per_page' => ['nullable', 'integer', 'min:1', 'max:100'],
             'search' => ['nullable', 'string', 'max:64'],
             'is_active' => ['nullable', 'boolean'],
+            'role' => ['nullable', 'string', Rule::in([User::ROLE_WAREHOUSE, User::ROLE_ADMIN_GUDANG])],
+            'stock_location_id' => ['nullable', 'integer', 'min:1'],
         ]);
 
         /** @var User $actor */
@@ -56,7 +59,9 @@ class WarehouseUserController extends Controller
 
         $query = User::query()
             ->where('store_id', $actor->store_id)
-            ->where('role', User::ROLE_WAREHOUSE)
+            ->whereIn('role', [User::ROLE_WAREHOUSE, User::ROLE_ADMIN_GUDANG])
+            ->when(! empty($validated['role']), fn ($q) => $q->where('role', $validated['role']))
+            ->when(! empty($validated['stock_location_id']), fn ($q) => $q->where('stock_location_id', (int) $validated['stock_location_id']))
             ->orderByDesc('id');
 
         if (! empty($validated['search'])) {
@@ -91,18 +96,34 @@ class WarehouseUserController extends Controller
             'username' => ['required', 'string', 'alpha_dash', 'min:3', 'max:64', Rule::unique('users', 'username')],
             'password' => ['required', 'string', 'min:8', 'max:128'],
             'is_active' => ['nullable', 'boolean'],
+            // Hanya admin_gudang yang diakui sebagai role khusus;
+            // nilai lain (termasuk administrator) tetap gudang biasa
+            // agar endpoint ini tidak bisa membuat akun admin.
+            'role' => ['nullable', 'string', 'max:32'],
+            'stock_location_id' => ['nullable', 'integer', 'min:1'],
         ]);
 
         /** @var User $actor */
         $actor = $request->user();
+        $role = ($validated['role'] ?? null) === User::ROLE_ADMIN_GUDANG
+            ? User::ROLE_ADMIN_GUDANG
+            : User::ROLE_WAREHOUSE;
 
-        $warehouse = DB::transaction(function () use ($validated, $actor, $request): User {
+        $locationError = $this->validateLocationBinding($actor, $role, $validated['stock_location_id'] ?? null);
+        if ($locationError !== null) {
+            return $locationError;
+        }
+
+        $warehouse = DB::transaction(function () use ($validated, $actor, $request, $role): User {
             $user = new User;
             $user->store_id = $actor->store_id;
+            $user->stock_location_id = $role === User::ROLE_ADMIN_GUDANG
+                ? (int) $validated['stock_location_id']
+                : null;
             $user->name = $validated['name'];
             $user->username = $validated['username'];
             $user->password = $validated['password'];
-            $user->role = User::ROLE_WAREHOUSE;
+            $user->role = $role;
             $user->is_active = array_key_exists('is_active', $validated) ? (bool) $validated['is_active'] : true;
             $user->auth_version = 1;
             $user->save();
@@ -116,6 +137,7 @@ class WarehouseUserController extends Controller
                         'name' => $user->name,
                         'username' => $user->username,
                         'role' => $user->role,
+                        'stock_location_id' => $user->stock_location_id,
                         'is_active' => $user->is_active,
                     ],
                 ],
@@ -146,18 +168,50 @@ class WarehouseUserController extends Controller
     public function update(Request $request, int $id): JsonResponse
     {
         $validated = $request->validate([
-            'name' => ['required', 'string', 'max:255'],
+            'name' => ['nullable', 'string', 'max:255'],
+            'role' => ['nullable', 'string', Rule::in([User::ROLE_WAREHOUSE, User::ROLE_ADMIN_GUDANG])],
+            'stock_location_id' => ['nullable', 'integer', 'min:1'],
         ]);
 
         /** @var User $actor */
         $actor = $request->user();
 
-        $warehouse = DB::transaction(function () use ($id, $validated, $actor, $request): User {
+        $existing = User::query()
+            ->where('store_id', $actor->store_id)
+            ->whereIn('role', [User::ROLE_WAREHOUSE, User::ROLE_ADMIN_GUDANG])
+            ->findOrFail($id);
+        $newRole = $validated['role'] ?? $existing->role;
+        $newLocationId = array_key_exists('stock_location_id', $validated)
+            ? $validated['stock_location_id']
+            : $existing->stock_location_id;
+        $locationError = $this->validateLocationBinding($actor, $newRole, $newLocationId !== null ? (int) $newLocationId : null);
+        if ($locationError !== null) {
+            return $locationError;
+        }
+
+        $warehouse = DB::transaction(function () use ($id, $validated, $actor, $request, $newRole, $newLocationId): User {
             $user = $this->findWarehouseUser($actor, $id);
 
             $beforeName = $user->name;
-            $user->name = $validated['name'];
+            $bindingChanged = $user->role !== $newRole
+                || (int) ($user->stock_location_id ?? 0) !== (int) ($newLocationId ?? 0);
+            if (! empty($validated['name'])) {
+                $user->name = $validated['name'];
+            }
+            $user->role = $newRole;
+            $user->stock_location_id = $newRole === User::ROLE_ADMIN_GUDANG
+                ? (int) $newLocationId
+                : null;
+            if ($bindingChanged) {
+                // Ikatan gudang berubah: sesi lama tidak boleh lanjut
+                // mengakses gudang sebelumnya.
+                $user->auth_version = ((int) $user->auth_version) + 1;
+            }
             $user->save();
+
+            if ($bindingChanged) {
+                $this->loginLock->revokeAllSessions($user);
+            }
 
             AuditLog::query()->create([
                 'actor_id' => $actor->id,
@@ -165,7 +219,11 @@ class WarehouseUserController extends Controller
                 'action' => 'warehouse.updated',
                 'changes' => [
                     'before' => ['name' => $beforeName],
-                    'after' => ['name' => $user->name],
+                    'after' => [
+                        'name' => $user->name,
+                        'role' => $user->role,
+                        'stock_location_id' => $user->stock_location_id,
+                    ],
                 ],
                 'ip_address' => $request->ip(),
                 'user_agent' => $request->userAgent(),
@@ -188,6 +246,21 @@ class WarehouseUserController extends Controller
         /** @var User $actor */
         $actor = $request->user();
         $newStatus = (bool) $validated['is_active'];
+
+        $existing = User::query()
+            ->where('store_id', $actor->store_id)
+            ->whereIn('role', [User::ROLE_WAREHOUSE, User::ROLE_ADMIN_GUDANG])
+            ->findOrFail($id);
+        if ($newStatus && $existing->isAdminGudang()) {
+            $locationError = $this->validateLocationBinding(
+                $actor,
+                User::ROLE_ADMIN_GUDANG,
+                $existing->stock_location_id !== null ? (int) $existing->stock_location_id : null,
+            );
+            if ($locationError !== null) {
+                return $locationError;
+            }
+        }
 
         $warehouse = DB::transaction(function () use ($id, $newStatus, $actor, $request): User {
             $user = $this->findWarehouseUser($actor, $id);
@@ -388,9 +461,44 @@ class WarehouseUserController extends Controller
     {
         return User::query()
             ->where('store_id', $actor->store_id)
-            ->where('role', User::ROLE_WAREHOUSE)
+            ->whereIn('role', [User::ROLE_WAREHOUSE, User::ROLE_ADMIN_GUDANG])
             ->lockForUpdate()
             ->findOrFail($id);
+    }
+
+    /**
+     * admin_gudang wajib terikat satu gudang luar (external) aktif milik
+     * store admin yang mengelola; gudang biasa tidak terikat lokasi.
+     */
+    private function validateLocationBinding(User $actor, string $role, ?int $stockLocationId): ?JsonResponse
+    {
+        if ($role !== User::ROLE_ADMIN_GUDANG) {
+            return null;
+        }
+
+        if ($stockLocationId === null) {
+            return ApiResponse::error(
+                'STOCK_LOCATION_REQUIRED',
+                'Akun admin gudang wajib diikat ke satu gudang luar (stock_location_id).',
+                422,
+            );
+        }
+
+        $location = StockLocation::withoutGlobalScopes()
+            ->where('store_id', $actor->store_id)
+            ->where('type', StockLocation::TYPE_EXTERNAL)
+            ->where('is_active', true)
+            ->find($stockLocationId);
+
+        if ($location === null) {
+            return ApiResponse::error(
+                'STOCK_LOCATION_INVALID',
+                'Gudang luar tidak ditemukan, bukan milik toko ini, atau sedang nonaktif.',
+                422,
+            );
+        }
+
+        return null;
     }
 
     private function hasHistory(int $userId): bool

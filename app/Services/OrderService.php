@@ -7,6 +7,7 @@ use App\Models\Customer;
 use App\Models\IdempotencyKey;
 use App\Models\Order;
 use App\Models\OrderItem;
+use App\Models\OrderItemStockAllocation;
 use App\Models\Product;
 use App\Models\StockHold;
 use App\Models\StockReservation;
@@ -25,6 +26,7 @@ class OrderService
 {
     public function __construct(
         private readonly AppNotificationService $notifications,
+        private readonly StockLocationService $stockLocations,
     ) {}
 
     /**
@@ -139,7 +141,7 @@ class OrderService
                     'resource_id' => $order->id,
                 ]);
 
-                $order->load(['owner', 'items']);
+                $order->load(['owner', 'items.stockAllocations.stockLocation']);
 
                 return [
                     'order' => $order,
@@ -267,7 +269,7 @@ class OrderService
                 'user_agent' => $userAgent,
             ]);
 
-            $order->load(['owner', 'items']);
+            $order->load(['owner', 'items.stockAllocations.stockLocation']);
 
             return [
                 'order' => $order,
@@ -474,6 +476,33 @@ class OrderService
                     }
                 }
 
+                // Rencana alokasi lokasi untuk semua item dihitung
+                // penuh dulu (store dulu, lalu gudang luar urut dibuat)
+                // sebelum ada mutasi, agar kegagalan satu item tidak
+                // meninggalkan reservasi parsial. Pesanan ber-hold
+                // mengonversi alokasi held-nya (lokasi asal hold).
+                $allocationPlans = [];
+                if (! $hasHoldRecords) {
+                    foreach ($order->items as $item) {
+                        /** @var Product $product */
+                        $product = $products->get($item->product_id);
+                        $plan = $this->stockLocations->planAllocation($product, (int) $item->total_pieces);
+                        if ($plan === null) {
+                            return $this->error(
+                                'INSUFFICIENT_AVAILABLE_STOCK',
+                                "Stok tersedia di lokasi aktif untuk {$product->item_code} tidak mencukupi.",
+                                422,
+                                [
+                                    'product_id' => $product->id,
+                                    'item_code' => $product->item_code,
+                                    'requested_pieces' => (int) $item->total_pieces,
+                                ],
+                            );
+                        }
+                        $allocationPlans[(int) $item->id] = $plan;
+                    }
+                }
+
                 $now = now();
                 foreach ($order->items as $item) {
                     /** @var Product $product */
@@ -499,6 +528,24 @@ class OrderService
                         'reserved_pieces' => (int) $item->total_pieces,
                         'status' => StockReservation::STATUS_ACTIVE,
                     ]);
+
+                    if ($hasHoldRecords) {
+                        $converted = $this->stockLocations->convertHoldsToReserved($order, $item, $product);
+                        if ($converted === null) {
+                            // Sudah divalidasi jumlah hold-nya di atas;
+                            // ini pengaman invarian alokasi lokasi.
+                            throw new \RuntimeException('Alokasi hold tidak cocok dengan qty item saat konfirmasi.');
+                        }
+                    } else {
+                        $this->stockLocations->createAllocations(
+                            $order,
+                            $item,
+                            null,
+                            $product,
+                            $allocationPlans[(int) $item->id],
+                            OrderItemStockAllocation::STATUS_RESERVED,
+                        );
+                    }
 
                     InventoryBroadcaster::dispatchAfterCommit(
                         $product->id,
@@ -540,7 +587,7 @@ class OrderService
                     'resource_id' => $order->id,
                 ]);
 
-                $order->load(['owner', 'items']);
+                $order->load(['owner', 'items.stockAllocations.stockLocation']);
                 $this->notifyOrderConfirmed($order, $actor);
 
                 return [
@@ -776,7 +823,42 @@ class OrderService
                     }
                 }
 
+                // Rencana alokasi lokasi baris baru dihitung sebelum
+                // reservasi lama dilepas; booking pesanan ini sendiri
+                // tidak mengurangi ketersediaan (excludeOrderId).
+                $allocationPlans = [];
+                foreach ($newLines as $line) {
+                    /** @var Product|null $product */
+                    $product = $products->get($line['product_id']);
+                    if ($product === null) {
+                        return $this->error('PRODUCT_INACTIVE', 'Barang tidak ditemukan atau sudah dihapus.', 422, [
+                            'product_id' => $line['product_id'],
+                        ]);
+                    }
+                    $plan = $this->stockLocations->planAllocation(
+                        $product,
+                        (int) $line['total_pieces'],
+                        excludeOrderId: (int) $order->id,
+                    );
+                    if ($plan === null) {
+                        return $this->error(
+                            'INSUFFICIENT_AVAILABLE_STOCK',
+                            'Stok tersedia di lokasi aktif tidak mencukupi untuk revisi pesanan.',
+                            422,
+                            [
+                                'product_id' => $line['product_id'],
+                                'requested_pieces' => (int) $line['total_pieces'],
+                            ],
+                        );
+                    }
+                    $allocationPlans[(int) $line['product_id']] = $plan;
+                }
+
                 $now = now();
+
+                // Alokasi lokasi lama dilepas ke lokasi asalnya, lalu
+                // reservasi lama dilepas dan delta agregat diterapkan.
+                $this->stockLocations->releaseOrderReservedAllocations((int) $order->id);
 
                 // Release all existing active reservations for this order and apply delta to products
                 foreach ($order->reservations->where('status', StockReservation::STATUS_ACTIVE) as $res) {
@@ -821,6 +903,17 @@ class OrderService
                         'reserved_pieces' => (int) $createdItem->total_pieces,
                         'status' => StockReservation::STATUS_ACTIVE,
                     ]);
+
+                    /** @var Product $product */
+                    $product = $products->get($createdItem->product_id);
+                    $this->stockLocations->createAllocations(
+                        $order,
+                        $createdItem,
+                        null,
+                        $product,
+                        $allocationPlans[(int) $createdItem->product_id],
+                        OrderItemStockAllocation::STATUS_RESERVED,
+                    );
                 }
 
                 $order->total_amount = $orderTotal->toScale(2, RoundingMode::HalfUp)->__toString();
@@ -858,7 +951,7 @@ class OrderService
                     'resource_id' => $order->id,
                 ]);
 
-                $order->load(['owner', 'items']);
+                $order->load(['owner', 'items.stockAllocations.stockLocation']);
                 $this->notifyOrderRevised($order, $actor, $reason);
 
                 return [
@@ -942,7 +1035,29 @@ class OrderService
                 $now = now();
                 $releasedSummary = [];
 
+                if ($order->status === Order::STATUS_DRAFT) {
+                    // Hold draft dilepas dan alokasi lokasinya kembali
+                    // tersedia di lokasi asal masing-masing.
+                    $activeHolds = StockHold::query()
+                        ->where('order_id', $order->id)
+                        ->where('status', StockHold::STATUS_ACTIVE)
+                        ->lockForUpdate()
+                        ->get();
+                    foreach ($activeHolds as $hold) {
+                        $hold->status = $hold->expires_at !== null && $hold->expires_at->isPast()
+                            ? StockHold::STATUS_EXPIRED
+                            : StockHold::STATUS_RELEASED;
+                        $hold->released_at = $now;
+                        $hold->release_reason = 'order_cancelled';
+                        $hold->save();
+                    }
+                    $this->stockLocations->releaseOrderHoldAllocations((int) $order->id);
+                }
+
                 if ($order->status === Order::STATUS_CONFIRMED) {
+                    // Reservasi lokasi kembali ke lokasi asal alokasi.
+                    $this->stockLocations->releaseOrderReservedAllocations((int) $order->id);
+
                     $activeReservations = $order->reservations->where('status', StockReservation::STATUS_ACTIVE);
                     $productIds = $activeReservations->pluck('product_id')->unique()->sort()->values()->all();
 
@@ -1012,7 +1127,7 @@ class OrderService
                     'resource_id' => $order->id,
                 ]);
 
-                $order->load(['owner', 'items']);
+                $order->load(['owner', 'items.stockAllocations.stockLocation']);
                 $this->notifyOrderCancelled($order, $actor, $trimmedReason);
 
                 return [
@@ -1050,7 +1165,7 @@ class OrderService
 
         // Gudang: pesanan terkonfirmasi masuk checklist pengambilan
         // barang. Tanpa nilai uang (gudang tidak melihat harga/modal).
-        $this->notifications->notifyWarehouseUsers(
+        $this->notifications->notifyWarehouseLocationUsers(
             storeId: (int) $order->store_id,
             exceptUserId: (int) $actor->id,
             type: 'warehouse_checklist.ready',
@@ -1061,6 +1176,7 @@ class OrderService
             targetId: (int) $order->id,
             targetPath: "/gudang/checklist/{$order->id}",
             dedupeKey: "warehouse_checklist:{$order->id}:ready:confirmed",
+            orderId: (int) $order->id,
         );
 
         if ($actor->isSales()) {
@@ -1319,7 +1435,7 @@ class OrderService
      */
     private function versionConflict(Order $order): array
     {
-        $order->load(['owner', 'items']);
+        $order->load(['owner', 'items.stockAllocations.stockLocation']);
 
         return $this->error(
             'VERSION_CONFLICT',

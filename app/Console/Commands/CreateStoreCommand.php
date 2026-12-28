@@ -3,6 +3,7 @@
 namespace App\Console\Commands;
 
 use App\Models\AuditLog;
+use App\Models\StockLocation;
 use App\Models\Store;
 use App\Models\User;
 use Illuminate\Console\Command;
@@ -53,6 +54,15 @@ class CreateStoreCommand extends Command
         [$store, $admin] = DB::transaction(function () use ($storeName, $name, $username, $password): array {
             $store = Store::query()->create([
                 'name' => $storeName,
+                'is_active' => true,
+            ]);
+
+            // Lokasi stok bawaan store; gudang luar ditambah admin
+            // utama lewat API setelah toko berjalan.
+            StockLocation::withoutGlobalScopes()->create([
+                'store_id' => $store->id,
+                'type' => StockLocation::TYPE_STORE,
+                'name' => 'Store',
                 'is_active' => true,
             ]);
 

@@ -17,6 +17,8 @@ class SalesReturnInspectionItem extends Model
         'sales_return_inspection_id',
         'sales_return_item_id',
         'product_id',
+        'item_code_snapshot',
+        'product_name_snapshot',
         'sellable_pieces',
         'unsellable_pieces',
         'condition_notes',
@@ -57,7 +59,7 @@ class SalesReturnInspectionItem extends Model
         return [
             'id' => $this->id,
             'sales_return_item_id' => (int) $this->sales_return_item_id,
-            'product_id' => (int) $this->product_id,
+            'product_id' => $this->product_id !== null ? (int) $this->product_id : null,
             'sellable_pieces' => (int) $this->sellable_pieces,
             'unsellable_pieces' => (int) $this->unsellable_pieces,
             'condition_notes' => $this->condition_notes,

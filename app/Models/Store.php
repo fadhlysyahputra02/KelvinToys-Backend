@@ -30,6 +30,11 @@ class Store extends Model
         return $this->hasMany(User::class);
     }
 
+    public function stockLocations(): HasMany
+    {
+        return $this->hasMany(StockLocation::class)->allocationOrder();
+    }
+
     /**
      * @return array<string, mixed>
      */

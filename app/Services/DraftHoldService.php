@@ -6,6 +6,7 @@ use App\Models\AuditLog;
 use App\Models\IdempotencyKey;
 use App\Models\Order;
 use App\Models\OrderItem;
+use App\Models\OrderItemStockAllocation;
 use App\Models\Product;
 use App\Models\StockHold;
 use App\Models\User;
@@ -19,6 +20,10 @@ use Illuminate\Support\Facades\DB;
 
 class DraftHoldService
 {
+    public function __construct(
+        private readonly StockLocationService $stockLocations,
+    ) {}
+
     /**
      * Set or update an absolute quantity on a draft order line and atomically acquire/update/release its temporary hold.
      *
@@ -92,7 +97,7 @@ class DraftHoldService
                 }
 
                 if ((int) $order->version !== $expectedVersion) {
-                    $order->load(['owner', 'items']);
+                    $order->load(['owner', 'items.stockAllocations.stockLocation']);
 
                     return $this->error(
                         'VERSION_CONFLICT',
@@ -140,6 +145,12 @@ class DraftHoldService
                         $existingHold->released_at = $now;
                         $existingHold->release_reason = 'line_removed';
                         $existingHold->save();
+                        $this->stockLocations->releaseHoldAllocations(
+                            [(int) $existingHold->id],
+                            $existingHold->status === StockHold::STATUS_EXPIRED
+                                ? OrderItemStockAllocation::STATUS_EXPIRED
+                                : OrderItemStockAllocation::STATUS_RELEASED,
+                        );
                     }
 
                     if ($existingItem !== null) {
@@ -169,7 +180,7 @@ class DraftHoldService
                         'resource_id' => $order->id,
                     ]);
 
-                    $order->load(['owner', 'items']);
+                    $order->load(['owner', 'items.stockAllocations.stockLocation']);
 
                     return [
                         'order' => $order,
@@ -219,7 +230,7 @@ class DraftHoldService
                     : $inputQuantity;
 
                 if ($desiredPieces > $maxAvailablePieces) {
-                    $order->load(['owner', 'items']);
+                    $order->load(['owner', 'items.stockAllocations.stockLocation']);
                     $acceptedHold = ($existingHold !== null && $existingHold->isCurrentlyActive())
                         ? $this->formatHold($existingHold)
                         : null;
@@ -235,6 +246,28 @@ class DraftHoldService
                             'max_available_pieces' => $maxAvailablePieces,
                             'accepted_order' => $order->toApiArray(includeItems: true),
                             'accepted_hold' => $acceptedHold,
+                            'server_time' => $now->toIso8601String(),
+                        ],
+                    );
+                }
+
+                // Alokasi lokasi hold (store dulu, lalu gudang luar);
+                // hold lama pesanan ini tidak mengurangi ketersediaan.
+                $allocationPlan = $this->stockLocations->planAllocation(
+                    $product,
+                    $desiredPieces,
+                    excludeOrderId: (int) $order->id,
+                );
+                if ($allocationPlan === null) {
+                    return $this->error(
+                        'INSUFFICIENT_AVAILABLE_STOCK',
+                        "Stok tersedia di lokasi aktif untuk {$product->item_code} tidak mencukupi.",
+                        422,
+                        [
+                            'product_id' => $product->id,
+                            'item_code' => $product->item_code,
+                            'requested_pieces' => $desiredPieces,
+                            'max_available_pieces' => $maxAvailablePieces,
                             'server_time' => $now->toIso8601String(),
                         ],
                     );
@@ -269,6 +302,7 @@ class DraftHoldService
                     $existingHold->released_at = $now;
                     $existingHold->release_reason = 'replaced_by_line_update';
                     $existingHold->save();
+                    $this->stockLocations->releaseHoldAllocations([(int) $existingHold->id]);
                 }
 
                 $newHold = StockHold::query()->create([
@@ -281,6 +315,15 @@ class DraftHoldService
                     'hold_revision' => $newHoldRevision,
                     'expires_at' => $expiresAt,
                 ]);
+
+                $this->stockLocations->createAllocations(
+                    $order,
+                    $orderItem,
+                    $newHold,
+                    $product,
+                    $allocationPlan,
+                    OrderItemStockAllocation::STATUS_HELD,
+                );
 
                 $order->total_amount = $this->recalculateOrderTotal($order);
                 $order->version = ((int) $order->version) + 1;
@@ -320,7 +363,7 @@ class DraftHoldService
                     'resource_id' => $order->id,
                 ]);
 
-                $order->load(['owner', 'items']);
+                $order->load(['owner', 'items.stockAllocations.stockLocation']);
 
                 return [
                     'order' => $order,
@@ -460,6 +503,12 @@ class DraftHoldService
                     $hold->released_at = $now;
                     $hold->release_reason = 'manual_release';
                     $hold->save();
+                    $this->stockLocations->releaseHoldAllocations(
+                        [(int) $hold->id],
+                        $hold->status === StockHold::STATUS_EXPIRED
+                            ? OrderItemStockAllocation::STATUS_EXPIRED
+                            : OrderItemStockAllocation::STATUS_RELEASED,
+                    );
                     $releasedCount++;
                 }
 
@@ -478,7 +527,7 @@ class DraftHoldService
                 }
             }
 
-            $order->load(['owner', 'items']);
+            $order->load(['owner', 'items.stockAllocations.stockLocation']);
 
             return [
                 'order' => $order,
@@ -541,7 +590,7 @@ class DraftHoldService
                 }
 
                 if ((int) $order->version !== $expectedVersion) {
-                    $order->load(['owner', 'items']);
+                    $order->load(['owner', 'items.stockAllocations.stockLocation']);
 
                     return $this->error(
                         'VERSION_CONFLICT',
@@ -633,6 +682,34 @@ class DraftHoldService
                     }
                 }
 
+                // Rencana alokasi lokasi semua item dulu (hold lama
+                // pesanan ini tidak mengurangi ketersediaan).
+                $allocationPlans = [];
+                foreach ($order->items as $item) {
+                    /** @var Product $product */
+                    $product = $products->get($item->product_id);
+                    $plan = $this->stockLocations->planAllocation(
+                        $product,
+                        (int) $item->total_pieces,
+                        excludeOrderId: (int) $order->id,
+                    );
+                    if ($plan === null) {
+                        return $this->error(
+                            'INSUFFICIENT_AVAILABLE_STOCK',
+                            "Stok tersedia di lokasi aktif untuk {$product->item_code} tidak mencukupi.",
+                            422,
+                            [
+                                'product_id' => $product->id,
+                                'item_code' => $product->item_code,
+                                'requested_pieces' => (int) $item->total_pieces,
+                            ],
+                        );
+                    }
+                    $allocationPlans[(int) $item->id] = $plan;
+                }
+
+                $this->stockLocations->releaseOrderHoldAllocations((int) $order->id);
+
                 // Release/expire any previous active holds of this order and create fresh ones
                 StockHold::query()
                     ->where('order_id', $order->id)
@@ -659,6 +736,16 @@ class DraftHoldService
                         'hold_revision' => $newHoldRevision,
                         'expires_at' => $expiresAt,
                     ]);
+                    /** @var Product $product */
+                    $product = $products->get($item->product_id);
+                    $this->stockLocations->createAllocations(
+                        $order,
+                        $item,
+                        $hold,
+                        $product,
+                        $allocationPlans[(int) $item->id],
+                        OrderItemStockAllocation::STATUS_HELD,
+                    );
                     $createdHolds[] = $this->formatHold($hold);
                 }
 
@@ -699,7 +786,7 @@ class DraftHoldService
                     'resource_id' => $order->id,
                 ]);
 
-                $order->load(['owner', 'items']);
+                $order->load(['owner', 'items.stockAllocations.stockLocation']);
 
                 return [
                     'order' => $order,
@@ -745,7 +832,7 @@ class DraftHoldService
             return $this->error('IDEMPOTENCY_CONFLICT', 'Idempotency key sudah digunakan dengan payload yang berbeda.', 409);
         }
 
-        $order = Order::query()->with(['owner', 'items'])->findOrFail($existingKey->resource_id);
+        $order = Order::query()->with(['owner', 'items.stockAllocations.stockLocation'])->findOrFail($existingKey->resource_id);
         $currentHold = StockHold::query()
             ->where('order_id', $order->id)
             ->where('product_id', $productId)
@@ -769,7 +856,7 @@ class DraftHoldService
             return $this->error('IDEMPOTENCY_CONFLICT', 'Idempotency key sudah digunakan dengan payload yang berbeda.', 409);
         }
 
-        $order = Order::query()->with(['owner', 'items'])->findOrFail($existingKey->resource_id);
+        $order = Order::query()->with(['owner', 'items.stockAllocations.stockLocation'])->findOrFail($existingKey->resource_id);
         $activeHolds = StockHold::query()
             ->where('order_id', $order->id)
             ->active()
@@ -798,6 +885,14 @@ class DraftHoldService
             'status' => $hold->status,
             'hold_revision' => (int) $hold->hold_revision,
             'expires_at' => $hold->expires_at?->toIso8601String(),
+            'allocations' => OrderItemStockAllocation::withoutGlobalScopes()
+                ->where('stock_hold_id', $hold->id)
+                ->where('status', OrderItemStockAllocation::STATUS_HELD)
+                ->with('stockLocation')
+                ->orderBy('id')
+                ->get()
+                ->map(fn (OrderItemStockAllocation $a): array => $a->toApiArray())
+                ->all(),
         ];
     }
 

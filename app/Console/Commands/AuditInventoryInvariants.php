@@ -56,6 +56,16 @@ class AuditInventoryInvariants extends Command
                     $issues[] = "Product #{$product->id}: reserved_stock ({$product->reserved_stock}) != active_reservations ({$expectedReserved})";
                 }
 
+                $locationSums = DB::table('product_stock_locations')
+                    ->where('product_id', $product->id)
+                    ->selectRaw('COALESCE(SUM(quantity_pieces), 0) as qty, COALESCE(SUM(reserved_pieces), 0) as reserved')
+                    ->first();
+                if ($locationSums !== null
+                    && ((int) $locationSums->qty !== (int) $product->sellable_stock
+                        || (int) $locationSums->reserved !== (int) $product->reserved_stock)) {
+                    $issues[] = "Product #{$product->id}: total lokasi (qty {$locationSums->qty}, reserved {$locationSums->reserved}) != agregat (sellable {$product->sellable_stock}, reserved {$product->reserved_stock})";
+                }
+
                 if ($product->availableStock() < 0) {
                     $issues[] = "Product #{$product->id}: available_stock negatif ({$product->availableStock()})";
                 }

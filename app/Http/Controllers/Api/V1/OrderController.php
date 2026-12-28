@@ -90,7 +90,7 @@ class OrderController extends Controller
         /** @var User $user */
         $user = $request->user();
 
-        $order = Order::query()->with(['owner', 'items', 'sale:id,order_id'])->findOrFail($id);
+        $order = Order::query()->with(['owner', 'items.stockAllocations.stockLocation', 'sale:id,order_id'])->findOrFail($id);
 
         if ($user->isSales() && (int) $order->owner_id !== (int) $user->id) {
             return ApiResponse::error(

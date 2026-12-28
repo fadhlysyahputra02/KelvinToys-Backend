@@ -3,95 +3,83 @@
 namespace App\Services;
 
 use App\Models\AuditLog;
+use App\Models\Order;
 use App\Models\OrderItem;
 use App\Models\Product;
-use App\Models\ProductCostHistory;
-use App\Models\SaleItem;
-use App\Models\SalesReturnInspectionItem;
-use App\Models\SalesReturnItem;
-use App\Models\StockHold;
-use App\Models\StockMovement;
-use App\Models\StockOperation;
-use App\Models\StockReceiptItem;
-use App\Models\StockReservation;
 use App\Models\User;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 
+/**
+ * Hard delete permanen barang, termasuk yang sudah punya stok dan
+ * riwayat transaksi.
+ *
+ * Riwayat (pesanan, penjualan/invoice, retur, checklist, mutasi stok,
+ * penerimaan, operasi, modal) tidak ikut terhapus: product_id-nya
+ * menjadi null (FK nullOnDelete) dan snapshot kode/nama/harga/qty yang
+ * sudah tersimpan di baris riwayat tetap tampil. Stok per lokasi barang
+ * ikut terhapus (cascade product_stock_locations).
+ *
+ * Penolakan hanya bila:
+ * - masih ada pesanan aktif draft/confirmed yang memuat barang
+ *   (pesanan belum final; selesaikan/batalkan dulu), atau
+ * - masih ada retur yang menunggu inspeksi (stok pending-nya tidak
+ *   akan punya tempat kembali bila barang dihapus).
+ */
 class ProductDeleteService
 {
     /**
-     * Evaluate whether a product is eligible for permanent deletion.
+     * Tabel riwayat yang snapshot kode/namanya dilengkapi dari barang
+     * sebelum dihapus (bila belum terisi).
      *
-     * @return array{eligible: bool, reasons: list<string>}
+     * @var list<string>
+     */
+    private const SNAPSHOT_TABLES = [
+        'stock_movements',
+        'stock_receipt_items',
+        'stock_operations',
+        'product_cost_histories',
+        'stock_reservations',
+        'stock_holds',
+        'sales_return_inspection_items',
+    ];
+
+    /**
+     * @return array{eligible: bool, reasons: list<string>, active_order_numbers: list<string>}
      */
     public function checkEligibility(Product $product): array
     {
         $reasons = [];
 
-        if ((int) $product->sellable_stock !== 0) {
-            $reasons[] = 'sellable_stock_non_zero';
+        $activeOrders = Order::withoutGlobalScopes()
+            ->whereIn('status', [Order::STATUS_DRAFT, Order::STATUS_CONFIRMED])
+            ->whereHas('items', fn ($q) => $q->where('product_id', $product->id))
+            ->orderBy('id')
+            ->pluck('order_number')
+            ->all();
+
+        if ($activeOrders !== []) {
+            $reasons[] = 'has_active_orders';
         }
 
-        if ((int) $product->reserved_stock !== 0) {
-            $reasons[] = 'reserved_stock_non_zero';
-        }
+        $pendingReturnPieces = (int) DB::table('sales_return_items')
+            ->where('product_id', $product->id)
+            ->selectRaw('COALESCE(SUM(returned_pieces - inspected_pieces), 0) as pending')
+            ->value('pending');
 
-        if ((int) $product->unsellable_stock !== 0) {
-            $reasons[] = 'unsellable_stock_non_zero';
-        }
-
-        if ((int) ($product->return_pending_inspection_stock ?? 0) !== 0) {
-            $reasons[] = 'return_pending_inspection_stock_non_zero';
-        }
-
-        if ((bool) $product->has_stock_history) {
-            $reasons[] = 'has_stock_history';
-        }
-
-        if (StockReceiptItem::query()->where('product_id', $product->id)->exists()) {
-            $reasons[] = 'has_stock_receipt_items';
-        }
-
-        if (StockMovement::query()->where('product_id', $product->id)->exists()) {
-            $reasons[] = 'has_stock_movements';
-        }
-
-        if (StockOperation::query()->where('product_id', $product->id)->exists()) {
-            $reasons[] = 'has_stock_operations';
-        }
-
-        if (OrderItem::query()->where('product_id', $product->id)->exists()) {
-            $reasons[] = 'has_order_items';
-        }
-
-        if (StockReservation::query()->where('product_id', $product->id)->exists()) {
-            $reasons[] = 'has_stock_reservations';
-        }
-
-        if (StockHold::query()->where('product_id', $product->id)->exists()) {
-            $reasons[] = 'has_stock_holds';
-        }
-
-        if (SaleItem::query()->where('product_id', $product->id)->exists()) {
-            $reasons[] = 'has_sale_items';
-        }
-
-        if (SalesReturnItem::query()->where('product_id', $product->id)->exists()) {
-            $reasons[] = 'has_sales_return_items';
-        }
-
-        if (SalesReturnInspectionItem::query()->where('product_id', $product->id)->exists()) {
-            $reasons[] = 'has_sales_return_inspection_items';
+        if ($pendingReturnPieces > 0 || (int) ($product->return_pending_inspection_stock ?? 0) > 0) {
+            $reasons[] = 'has_pending_return_inspection';
         }
 
         return [
             'eligible' => $reasons === [],
             'reasons' => $reasons,
+            'active_order_numbers' => $activeOrders,
         ];
     }
 
     /**
-     * Atomically hard-delete an active/inactive (non-trashed) product if eligible.
+     * Atomically hard-delete an active/inactive (non-trashed) product.
      *
      * @return array<string, mixed>
      */
@@ -127,7 +115,7 @@ class ProductDeleteService
     }
 
     /**
-     * Atomically hard-delete an existing soft-deleted product if eligible.
+     * Atomically hard-delete an existing soft-deleted product.
      *
      * @return array<string, mixed>
      */
@@ -164,6 +152,8 @@ class ProductDeleteService
             return [
                 'blocked' => true,
                 'reasons' => $eligibility['reasons'],
+                'active_order_numbers' => $eligibility['active_order_numbers'],
+                'message' => $this->blockedMessage($eligibility),
             ];
         }
 
@@ -174,16 +164,42 @@ class ProductDeleteService
             'item_code' => $itemCode,
             'name' => $product->name,
             'is_active' => (bool) $product->is_active,
+            'sellable_stock' => (int) $product->sellable_stock,
+            'reserved_stock' => (int) $product->reserved_stock,
+            'unsellable_stock' => (int) $product->unsellable_stock,
             'latest_cost_piece' => $product->latest_cost_piece !== null ? (string) $product->latest_cost_piece : null,
+            'stock_locations' => $product->stockLocationsPayload(),
         ];
 
-        $cleanedCostHistories = ProductCostHistory::query()
-            ->where('product_id', $deletedId)
-            ->delete();
+        // Lengkapi snapshot riwayat yang belum punya kode/nama agar
+        // tetap terbaca setelah product_id-nya menjadi null.
+        foreach (self::SNAPSHOT_TABLES as $table) {
+            if (! Schema::hasTable($table) || ! Schema::hasColumn($table, 'item_code_snapshot')) {
+                continue;
+            }
+            DB::table($table)
+                ->where('product_id', $deletedId)
+                ->whereNull('item_code_snapshot')
+                ->update([
+                    'item_code_snapshot' => $itemCode,
+                    'product_name_snapshot' => $product->name,
+                ]);
+        }
 
+        $historyCounts = [
+            'order_items' => OrderItem::withoutGlobalScopes()->where('product_id', $deletedId)->count(),
+            'sale_items' => DB::table('sale_items')->where('product_id', $deletedId)->count(),
+            'sales_return_items' => DB::table('sales_return_items')->where('product_id', $deletedId)->count(),
+            'stock_movements' => DB::table('stock_movements')->where('product_id', $deletedId)->count(),
+        ];
+
+        // forceDelete: product_stock_locations cascade terhapus,
+        // product_id riwayat menjadi null (snapshot tetap), alokasi
+        // lokasi tetap tercatat dengan snapshot-nya.
         $product->forceDelete();
 
         AuditLog::query()->create([
+            'store_id' => $product->store_id,
             'actor_id' => $actorId,
             'target_type' => 'product',
             'entity_id' => $deletedId,
@@ -191,7 +207,7 @@ class ProductDeleteService
             'changes' => [
                 'before' => $before,
                 'hard_deleted' => true,
-                'cleaned_cost_history_count' => $cleanedCostHistories,
+                'history_preserved_as_snapshot' => $historyCounts,
             ],
             'ip_address' => $ipAddress,
             'user_agent' => $userAgent,
@@ -201,7 +217,24 @@ class ProductDeleteService
             'deleted' => true,
             'product_id' => $deletedId,
             'item_code' => $itemCode,
-            'cleaned_cost_history_count' => $cleanedCostHistories,
+            'history_preserved_as_snapshot' => $historyCounts,
         ];
+    }
+
+    /**
+     * @param  array{reasons: list<string>, active_order_numbers: list<string>}  $eligibility
+     */
+    private function blockedMessage(array $eligibility): string
+    {
+        if (in_array('has_active_orders', $eligibility['reasons'], true)) {
+            $numbers = implode(', ', array_slice($eligibility['active_order_numbers'], 0, 5));
+            $more = count($eligibility['active_order_numbers']) > 5
+                ? ' dan '.(count($eligibility['active_order_numbers']) - 5).' pesanan lain'
+                : '';
+
+            return "Barang tidak bisa dihapus permanen karena masih ada pesanan aktif (draft/confirmed) yang memuat barang ini: {$numbers}{$more}. Selesaikan finalisasi atau batalkan pesanan tersebut dulu.";
+        }
+
+        return 'Barang tidak bisa dihapus permanen karena masih ada retur yang menunggu inspeksi. Selesaikan inspeksi retur dulu.';
     }
 }

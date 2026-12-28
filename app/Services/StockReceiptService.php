@@ -19,6 +19,10 @@ use Illuminate\Support\Str;
 
 class StockReceiptService
 {
+    public function __construct(
+        private readonly StockLocationService $stockLocations,
+    ) {}
+
     /**
      * @param  array<int, array<string, mixed>>  $items
      * @return array<string, mixed>
@@ -42,6 +46,10 @@ class StockReceiptService
                 'expected_pieces_per_box' => isset($item['expected_pieces_per_box']) ? (int) $item['expected_pieces_per_box'] : null,
                 'unit_cost_piece' => ProductNameMatcher::formatDecimal($item['unit_cost_piece']),
                 'set_as_latest_cost' => (bool) ($item['set_as_latest_cost'] ?? false),
+                // Lokasi tujuan stok masuk; null = lokasi store.
+                'stock_location_id' => isset($item['stock_location_id']) && $item['stock_location_id'] !== null
+                    ? (int) $item['stock_location_id']
+                    : null,
             ];
         }, $items);
 
@@ -108,6 +116,25 @@ class StockReceiptService
                             'details' => [],
                         ],
                     ];
+                }
+
+                foreach ($normalizedItems as $item) {
+                    if ($item['stock_location_id'] !== null) {
+                        $location = $this->stockLocations->resolveLocation(
+                            (int) $actor->store_id,
+                            $item['stock_location_id'],
+                        );
+                        if ($location === null || ! $location->is_active) {
+                            return [
+                                'error' => [
+                                    'code' => 'STOCK_LOCATION_INVALID',
+                                    'message' => 'Lokasi stok tujuan tidak ditemukan, bukan milik toko ini, atau sedang nonaktif.',
+                                    'status' => 422,
+                                    'details' => ['stock_location_id' => $item['stock_location_id']],
+                                ],
+                            ];
+                        }
+                    }
                 }
 
                 if ($type === StockReceipt::TYPE_INITIAL_STOCK) {
@@ -305,9 +332,19 @@ class StockReceiptService
             $costWasUnset = $product->latest_cost_piece === null;
             $effectiveSetAsLatestCost = $costWasUnset || $item['set_as_latest_cost'];
 
+            $location = $this->stockLocations->resolveLocation(
+                (int) $product->store_id,
+                isset($item['stock_location_id']) && $item['stock_location_id'] !== null
+                    ? (int) $item['stock_location_id']
+                    : null,
+            );
+
             StockReceiptItem::query()->create([
                 'stock_receipt_id' => $receipt->id,
                 'product_id' => $product->id,
+                'stock_location_id' => $location?->id,
+                'item_code_snapshot' => $product->item_code,
+                'product_name_snapshot' => $product->name,
                 'input_quantity' => $item['input_quantity'],
                 'input_unit' => $item['input_unit'],
                 'snapshot_pieces_per_box' => $snapshotPiecesPerBox,
@@ -320,6 +357,12 @@ class StockReceiptService
             $balanceBefore = (int) $product->sellable_stock;
             $balanceAfter = $balanceBefore + $totalPieces;
 
+            // Rincian lokasi ikut naik di lokasi tujuan (default store).
+            $this->stockLocations->ensureProductRows($product);
+            if ($location !== null) {
+                $this->stockLocations->addQuantityToLocation($product, (int) $location->id, $totalPieces);
+            }
+
             $product->sellable_stock = $balanceAfter;
             $product->has_stock_history = true;
             $product->inventory_revision = ((int) ($product->inventory_revision ?? 1)) + 1;
@@ -330,6 +373,8 @@ class StockReceiptService
 
                 ProductCostHistory::query()->create([
                     'product_id' => $product->id,
+                    'item_code_snapshot' => $product->item_code,
+                    'product_name_snapshot' => $product->name,
                     'cost_before' => $costBefore,
                     'cost_after' => $item['unit_cost_piece'],
                     'change_source' => $type,
@@ -358,6 +403,9 @@ class StockReceiptService
 
             StockMovement::query()->create([
                 'product_id' => $product->id,
+                'stock_location_id' => $location?->id,
+                'item_code_snapshot' => $product->item_code,
+                'product_name_snapshot' => $product->name,
                 'stock_bucket' => StockMovement::BUCKET_SELLABLE,
                 'movement_type' => $type,
                 'quantity_delta' => $totalPieces,
@@ -371,6 +419,7 @@ class StockReceiptService
 
             $auditSummary[] = [
                 'product_id' => $product->id,
+                'stock_location_id' => $location?->id,
                 'total_pieces' => $totalPieces,
                 'balance_before' => $balanceBefore,
                 'balance_after' => $balanceAfter,

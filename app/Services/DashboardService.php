@@ -149,10 +149,16 @@ class DashboardService
             // Sama seperti daftar checklist gudang status pending:
             // pesanan confirmed/finalized yang checklistnya belum
             // completed, termasuk yang checklistnya belum dibuat.
+            // Checklist per lokasi: pesanan belum selesai bila belum
+            // ada checklist sama sekali atau ada lokasi yang
+            // checklistnya belum completed.
             'warehouse_checklists_unfinished' => Order::query()
                 ->whereIn('status', WarehouseChecklistService::ELIGIBLE_ORDER_STATUSES)
-                ->whereDoesntHave('warehouseChecklist', function (Builder $query): void {
-                    $query->where('status', WarehouseChecklist::STATUS_COMPLETED);
+                ->where(function (Builder $query): void {
+                    $query->whereDoesntHave('warehouseChecklists')
+                        ->orWhereHas('warehouseChecklists', function (Builder $q): void {
+                            $q->where('status', '!=', WarehouseChecklist::STATUS_COMPLETED);
+                        });
                 })
                 ->count(),
         ];

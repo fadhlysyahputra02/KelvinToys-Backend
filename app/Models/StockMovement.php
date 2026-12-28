@@ -21,6 +21,9 @@ class StockMovement extends Model
     protected $fillable = [
         'store_id',
         'product_id',
+        'stock_location_id',
+        'item_code_snapshot',
+        'product_name_snapshot',
         'stock_bucket',
         'movement_type',
         'quantity_delta',
@@ -61,7 +64,10 @@ class StockMovement extends Model
     {
         return [
             'id' => $this->id,
-            'product_id' => $this->product_id,
+            'product_id' => $this->product_id !== null ? (int) $this->product_id : null,
+            'stock_location_id' => $this->stock_location_id !== null ? (int) $this->stock_location_id : null,
+            'item_code_snapshot' => $this->item_code_snapshot,
+            'product_name_snapshot' => $this->product_name_snapshot,
             'stock_bucket' => $this->stock_bucket ?? self::BUCKET_SELLABLE,
             'product' => $this->relationLoaded('product') && $this->product ? [
                 'id' => $this->product->id,

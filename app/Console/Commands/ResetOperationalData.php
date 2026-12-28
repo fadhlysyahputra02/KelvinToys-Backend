@@ -21,6 +21,9 @@ class ResetOperationalData extends Command
      * @var list<string>
      */
     private const TRANSACTION_TABLES = [
+        'order_item_stock_allocations',
+        'warehouse_checklist_items',
+        'warehouse_checklists',
         'sales_return_inspection_items',
         'sales_return_inspections',
         'sales_return_refunds',
@@ -150,6 +153,13 @@ class ResetOperationalData extends Command
                 }
 
                 DB::table('products')->update($updates);
+
+                if (Schema::hasTable('product_stock_locations')) {
+                    DB::table('product_stock_locations')->update([
+                        'quantity_pieces' => 0,
+                        'reserved_pieces' => 0,
+                    ]);
+                }
             }
         } catch (Throwable $e) {
             throw $e;

@@ -21,6 +21,8 @@ class ProductCostHistory extends Model
     protected $fillable = [
         'store_id',
         'product_id',
+        'item_code_snapshot',
+        'product_name_snapshot',
         'cost_before',
         'cost_after',
         'change_source',

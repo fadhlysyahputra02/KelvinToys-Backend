@@ -139,7 +139,7 @@ class ProductDeleteTest extends TestCase
         $this->assertSame(1, AuditLog::query()->where('target_type', 'product')->where('entity_id', $oldId)->where('action', 'product.deleted')->count());
     }
 
-    public function test_delete_blocked_for_product_with_stock_or_operational_history_even_if_zero_stock(): void
+    public function test_hard_delete_allowed_with_stock_and_history_snapshot_preserved(): void
     {
         [$admin, $adminToken] = $this->createAdminToken();
 
@@ -158,10 +158,12 @@ class ProductDeleteTest extends TestCase
         ]);
         $withStock->save();
 
+        // Stok tersisa tidak lagi menghalangi hard delete permanen.
         $this->withToken($adminToken)
             ->deleteJson("/api/v1/admin/products/{$withStock->id}", ['version' => 1])
-            ->assertStatus(422)
-            ->assertJsonPath('error.code', 'PRODUCT_DELETE_BLOCKED');
+            ->assertOk()
+            ->assertJsonPath('data.deleted', true);
+        $this->assertNull(Product::withTrashed()->find($withStock->id));
 
         $zeroWithHistory = new Product();
         $zeroWithHistory->forceFill([
@@ -191,10 +193,14 @@ class ProductDeleteTest extends TestCase
 
         $this->withToken($adminToken)
             ->deleteJson("/api/v1/admin/products/{$zeroWithHistory->id}", ['version' => 1])
-            ->assertStatus(422)
-            ->assertJsonPath('error.code', 'PRODUCT_DELETE_BLOCKED');
+            ->assertOk()
+            ->assertJsonPath('data.deleted', true);
 
-        $this->assertNotNull(Product::query()->find($zeroWithHistory->id));
+        $this->assertNull(Product::withTrashed()->find($zeroWithHistory->id));
+        // Riwayat mutasi tetap ada sebagai snapshot tanpa product_id.
+        $movement = StockMovement::query()->where('item_code_snapshot', 'KT-HD-HIST')->first();
+        $this->assertNotNull($movement);
+        $this->assertNull($movement->product_id);
     }
 
     public function test_version_conflict_race_restock_and_rollback_on_cleanup_failure(): void
@@ -261,7 +267,7 @@ class ProductDeleteTest extends TestCase
             'version' => 1,
         ]);
 
-        // Restock occurs first -> delete rejected
+        // Restock occurs first -> hard delete tetap boleh (riwayat snapshot)
         $this->withToken($adminToken)
             ->postJson('/api/v1/admin/inventory/restock', [
                 'idempotency_key' => 'hd-race-restock-001',
@@ -278,10 +284,10 @@ class ProductDeleteTest extends TestCase
 
         $this->withToken($adminToken)
             ->deleteJson("/api/v1/admin/products/{$product->id}", ['version' => 1])
-            ->assertStatus(422)
-            ->assertJsonPath('error.code', 'PRODUCT_DELETE_BLOCKED');
+            ->assertOk()
+            ->assertJsonPath('data.deleted', true);
 
-        $this->assertNotNull(Product::query()->find($product->id));
+        $this->assertNull(Product::withTrashed()->find($product->id));
     }
 
     public function test_purge_soft_deleted_products_dry_run_and_selective_execute(): void
@@ -324,17 +330,17 @@ class ProductDeleteTest extends TestCase
         $this->assertNotNull(Product::withTrashed()->find($eligibleTrashed->id));
         $this->assertNotNull(Product::withTrashed()->find($blockedTrashed->id));
 
-        // 14. Execute with both IDs only purges the eligible one and leaves the blocked one intact
+        // 14. Execute purges both: stok tersisa tidak lagi menghalangi hard delete
         $this->artisan('app:purge-soft-deleted-products', [
             '--id' => [$eligibleTrashed->id, $blockedTrashed->id],
             '--execute' => true,
             '--force' => true,
         ])
-            ->expectsOutputToContain('Selesai: 1 produk dihapus permanen, 0 dilewati.')
+            ->expectsOutputToContain('Selesai: 2 produk dihapus permanen, 0 dilewati.')
             ->assertSuccessful();
 
         $this->assertNull(Product::withTrashed()->find($eligibleTrashed->id));
-        $this->assertNotNull(Product::withTrashed()->find($blockedTrashed->id));
+        $this->assertNull(Product::withTrashed()->find($blockedTrashed->id));
 
         $purgeAudit = AuditLog::query()
             ->where('target_type', 'product')

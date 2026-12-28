@@ -39,6 +39,7 @@ class InventoryController extends Controller
         $search = trim((string) ($validated['search'] ?? ''));
 
         $query = Product::query()
+            ->with('stockLocationRows')
             ->withSum('activeTemporaryHolds as temp_reserved_stock', 'held_pieces');
 
         if ($user->isSales() || $user->isWarehouse()) {
@@ -91,6 +92,7 @@ class InventoryController extends Controller
         $user = $request->user();
 
         $query = Product::query()
+            ->with('stockLocationRows')
             ->withSum('activeTemporaryHolds as temp_reserved_stock', 'held_pieces');
         if ($user->isSales() || $user->isWarehouse()) {
             $query->where('is_active', true);

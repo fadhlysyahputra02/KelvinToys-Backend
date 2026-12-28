@@ -23,6 +23,7 @@ class ReturnService
 {
     public function __construct(
         private readonly AppNotificationService $notifications,
+        private readonly StockLocationService $stockLocations,
     ) {}
 
     /**
@@ -53,7 +54,7 @@ class ReturnService
 
             return [
                 'sale_item_id' => $item->id,
-                'product_id' => (int) $item->product_id,
+                'product_id' => $item->product_id !== null ? (int) $item->product_id : null,
                 'item_code_snapshot' => $item->item_code_snapshot,
                 'product_name_snapshot' => $item->product_name_snapshot,
                 'input_quantity' => (int) $item->input_quantity,
@@ -190,6 +191,17 @@ class ReturnService
                     );
                 }
 
+                foreach ($preview['lines'] as $line) {
+                    if ($line['product_id'] === null || ! $products->has((int) $line['product_id'])) {
+                        return $this->error(
+                            'PRODUCT_DELETED',
+                            "Barang {$line['item_code_snapshot']} sudah dihapus permanen dari katalog sehingga retur stoknya tidak bisa diproses. Riwayat penjualan tetap tersimpan sebagai snapshot.",
+                            422,
+                            ['item_code_snapshot' => $line['item_code_snapshot']],
+                        );
+                    }
+                }
+
                 $now = now();
                 $totals = $preview['totals'];
                 $refundDueCents = $this->toCents($totals['refund_due']);
@@ -263,6 +275,8 @@ class ReturnService
 
                     StockMovement::query()->create([
                         'product_id' => $product->id,
+                        'item_code_snapshot' => $product->item_code,
+                        'product_name_snapshot' => $product->name,
                         'stock_bucket' => StockMovement::BUCKET_RETURN_PENDING_INSPECTION,
                         'movement_type' => 'return_received',
                         'quantity_delta' => $qty,
@@ -615,6 +629,14 @@ class ReturnService
                         );
                     }
 
+                    if ($returnItem->product_id === null) {
+                        return $this->error(
+                            'PRODUCT_DELETED',
+                            "Barang {$returnItem->item_code_snapshot} sudah dihapus permanen sehingga inspeksi retur tidak bisa mengembalikan stoknya.",
+                            422,
+                        );
+                    }
+
                     $productIds[] = (int) $returnItem->product_id;
                 }
 
@@ -670,6 +692,8 @@ class ReturnService
 
                     StockMovement::query()->create([
                         'product_id' => $product->id,
+                        'item_code_snapshot' => $product->item_code,
+                        'product_name_snapshot' => $product->name,
                         'stock_bucket' => StockMovement::BUCKET_RETURN_PENDING_INSPECTION,
                         'movement_type' => 'return_inspection_out',
                         'quantity_delta' => -$total,
@@ -687,8 +711,20 @@ class ReturnService
                         $sellableAfter = $sellableBefore + $sellable;
                         $product->sellable_stock = $sellableAfter;
 
+                        // Stok sellable kembali ke lokasi asal alokasi
+                        // penjualan (store/gudang luar), bukan asal
+                        // masuk lokasi store.
+                        $saleItem = SaleItem::query()->find($returnItem->sale_item_id);
+                        $this->stockLocations->restockReturnedToOrigin(
+                            $product,
+                            $saleItem?->order_item_id !== null ? (int) $saleItem->order_item_id : null,
+                            $sellable,
+                        );
+
                         StockMovement::query()->create([
                             'product_id' => $product->id,
+                            'item_code_snapshot' => $product->item_code,
+                            'product_name_snapshot' => $product->name,
                             'stock_bucket' => StockMovement::BUCKET_SELLABLE,
                             'movement_type' => 'return_inspection_sellable',
                             'quantity_delta' => $sellable,
@@ -709,6 +745,8 @@ class ReturnService
 
                         StockMovement::query()->create([
                             'product_id' => $product->id,
+                            'item_code_snapshot' => $product->item_code,
+                            'product_name_snapshot' => $product->name,
                             'stock_bucket' => StockMovement::BUCKET_UNSELLABLE,
                             'movement_type' => 'return_inspection_unsellable',
                             'quantity_delta' => $unsellable,
@@ -737,6 +775,8 @@ class ReturnService
                         'sales_return_inspection_id' => $inspection->id,
                         'sales_return_item_id' => $returnItem->id,
                         'product_id' => $product->id,
+                        'item_code_snapshot' => $product->item_code,
+                        'product_name_snapshot' => $product->name,
                         'sellable_pieces' => $sellable,
                         'unsellable_pieces' => $unsellable,
                         'condition_notes' => $entry['condition_notes'],
@@ -991,7 +1031,7 @@ class ReturnService
 
             $lines[] = [
                 'sale_item_id' => $saleItemId,
-                'product_id' => (int) $saleItem->product_id,
+                'product_id' => $saleItem->product_id !== null ? (int) $saleItem->product_id : null,
                 'item_code_snapshot' => $saleItem->item_code_snapshot,
                 'product_name_snapshot' => $saleItem->product_name_snapshot,
                 'sold_pieces' => $soldPieces,

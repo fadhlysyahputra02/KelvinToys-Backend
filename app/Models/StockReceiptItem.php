@@ -20,6 +20,9 @@ class StockReceiptItem extends Model
         'store_id',
         'stock_receipt_id',
         'product_id',
+        'stock_location_id',
+        'item_code_snapshot',
+        'product_name_snapshot',
         'input_quantity',
         'input_unit',
         'snapshot_pieces_per_box',
@@ -59,7 +62,10 @@ class StockReceiptItem extends Model
     {
         return [
             'id' => $this->id,
-            'product_id' => $this->product_id,
+            'product_id' => $this->product_id !== null ? (int) $this->product_id : null,
+            'stock_location_id' => $this->stock_location_id !== null ? (int) $this->stock_location_id : null,
+            'item_code_snapshot' => $this->item_code_snapshot,
+            'product_name_snapshot' => $this->product_name_snapshot,
             'product' => $this->relationLoaded('product') && $this->product ? [
                 'id' => $this->product->id,
                 'item_code' => $this->product->item_code,

@@ -4,30 +4,31 @@ namespace App\Services;
 
 use App\Models\AuditLog;
 use App\Models\Order;
+use App\Models\OrderItemStockAllocation;
+use App\Models\StockLocation;
 use App\Models\User;
 use App\Models\WarehouseChecklist;
 use App\Models\WarehouseChecklistItem;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 
 /**
- * Checklist pengambilan barang gudang.
+ * Checklist pengambilan barang per lokasi ambil.
  *
- * Pesanan yang masuk checklist: yang sudah terkonfirmasi sales/admin
- * (confirmed, stok sudah ter-reservasi) dan yang sudah final/lunas
- * (finalized, pembayaran terkonfirmasi admin). Draft belum pasti dan
- * cancelled tidak pernah masuk. Checklist selesai tetap tersimpan;
- * pesanan confirmed yang checklistnya sudah selesai lalu difinalisasi
- * tidak muncul lagi sebagai pekerjaan baru.
+ * Satu pesanan confirmed/finalized bisa punya beberapa checklist:
+ * satu untuk lokasi store (role warehouse) dan satu untuk tiap gudang
+ * luar yang kebagian alokasi (admin_gudang gudang itu). Item checklist
+ * hanya berisi qty alokasi di lokasi tersebut, dengan keterangan
+ * lokasi "Stock Gudang Store" / "Stock Gudang Luar {nama}". Admin
+ * utama memantau semua lokasi; mutasi centang/selesai/buka lagi hanya
+ * gudang lokasi terkait.
  *
- * State tersimpan di backend (warehouse_checklists + items) agar
- * konsisten antar perangkat. Snapshot item diselaraskan ulang setiap
- * checklist dibuka/diubah: revisi pesanan confirmed yang mengubah
- * qty/satuan mereset centang item terkait, dan bila checklist sudah
- * selesai, revisi membukanya kembali (audit tercatat).
- *
- * Hanya role gudang yang boleh mencentang/menyelesaikan/membuka lagi;
- * admin hanya melihat (ditegakkan di route). Semua query terikat
- * store_id lewat global scope BelongsToStore + cek eksplisit toko aktor.
+ * Snapshot item diselaraskan ulang setiap checklist dibuka/diubah dari
+ * alokasi pesanan terkini: revisi yang mengubah qty alokasi di lokasi
+ * itu mereset centang item terkait, dan checklist selesai yang
+ * itemnya berubah dibuka kembali (audit tercatat). Pesanan lama tanpa
+ * alokasi (dibuat manual di luar alur order) diperlakukan seluruhnya
+ * dari lokasi store.
  */
 class WarehouseChecklistService
 {
@@ -39,6 +40,7 @@ class WarehouseChecklistService
 
     public function __construct(
         private readonly AppNotificationService $notifications,
+        private readonly StockLocationService $stockLocations,
     ) {}
 
     public static function isEligible(Order $order): bool
@@ -47,44 +49,108 @@ class WarehouseChecklistService
     }
 
     /**
-     * Buat/selaraskan checklist untuk pesanan eligible. Mengembalikan
-     * checklist dengan items.checker + completer termuat, atau null bila
-     * pesanan tidak eligible.
+     * Lokasi yang boleh dilihat aktor: admin semua lokasi store-nya,
+     * warehouse hanya lokasi store, admin_gudang hanya gudang luarnya.
+     *
+     * @return list<int>|null null = semua lokasi
      */
-    public function ensureForOrder(Order $order, ?User $actor = null): ?WarehouseChecklist
+    public function visibleLocationIds(User $actor): ?array
     {
-        if (! self::isEligible($order)) {
+        if ($actor->isAdministrator()) {
             return null;
         }
+        if ($actor->isWarehouse()) {
+            return [(int) $this->stockLocations->ensureStoreLocation((int) $actor->store_id)->id];
+        }
+        if ($actor->isAdminGudang() && $actor->stock_location_id !== null) {
+            return [(int) $actor->stock_location_id];
+        }
 
-        return DB::transaction(function () use ($order, $actor): WarehouseChecklist {
+        return [];
+    }
+
+    public function canMutateLocation(User $actor, int $locationId): bool
+    {
+        $visible = $this->visibleLocationIds($actor);
+
+        return $visible !== null && in_array($locationId, $visible, true)
+            && ($actor->isWarehouse() || $actor->isAdminGudang());
+    }
+
+    /**
+     * Buat/selaraskan checklist semua lokasi ambil pesanan eligible.
+     * Mengembalikan checklist yang terlihat aktor (admin: semua),
+     * terurut store dulu lalu gudang luar urut dibuat; koleksi kosong
+     * bila pesanan tidak eligible atau tidak ada alokasi di lokasi aktor.
+     *
+     * @return Collection<int, WarehouseChecklist>
+     */
+    public function ensureForOrder(Order $order, ?User $actor = null): Collection
+    {
+        if (! self::isEligible($order)) {
+            return collect();
+        }
+
+        $checklists = DB::transaction(function () use ($order, $actor): Collection {
             $lockedOrder = Order::query()
                 ->with('items')
                 ->lockForUpdate()
                 ->findOrFail($order->id);
 
-            $checklist = WarehouseChecklist::query()
+            $groups = $this->allocationGroups($lockedOrder);
+            $involvedLocationIds = array_keys($groups);
+
+            $existing = WarehouseChecklist::query()
                 ->where('order_id', $lockedOrder->id)
                 ->lockForUpdate()
-                ->first();
+                ->get()
+                ->keyBy('stock_location_id');
 
-            if ($checklist === null) {
-                $checklist = WarehouseChecklist::query()->create([
-                    'store_id' => $lockedOrder->store_id,
-                    'order_id' => $lockedOrder->id,
-                    'status' => WarehouseChecklist::STATUS_PENDING,
-                ]);
+            // Checklist lokasi yang tidak lagi kebagian alokasi (mis.
+            // revisi memindahkan qty) dibuang beserta itemnya.
+            foreach ($existing as $locationId => $checklist) {
+                if (! in_array((int) $locationId, $involvedLocationIds, true)) {
+                    $checklist->items()->delete();
+                    $checklist->delete();
+                    $existing->forget($locationId);
+                }
             }
 
-            $this->syncItems($lockedOrder, $checklist, $actor);
+            $result = collect();
+            foreach ($groups as $locationId => $group) {
+                /** @var WarehouseChecklist|null $checklist */
+                $checklist = $existing->get($locationId);
+                if ($checklist === null) {
+                    $checklist = WarehouseChecklist::query()->create([
+                        'store_id' => $lockedOrder->store_id,
+                        'order_id' => $lockedOrder->id,
+                        'stock_location_id' => $locationId,
+                        'status' => WarehouseChecklist::STATUS_PENDING,
+                    ]);
+                }
 
-            return $this->loadDetail($checklist);
+                $this->syncItems($lockedOrder, $checklist, $group['items'], $actor);
+                $checklist->setRelation('stockLocation', $group['location']);
+                $result->push($this->loadDetail($checklist));
+            }
+
+            return $result;
         }, 3);
+
+        if ($actor !== null) {
+            $visible = $this->visibleLocationIds($actor);
+            if ($visible !== null) {
+                $checklists = $checklists
+                    ->filter(fn (WarehouseChecklist $c): bool => in_array((int) $c->stock_location_id, $visible, true))
+                    ->values();
+            }
+        }
+
+        return $checklists;
     }
 
     /**
-     * Centang/batalkan centang satu item. Idempoten: mengeset nilai yang
-     * sama tidak menulis audit baru.
+     * Centang/batalkan centang satu item checklist lokasi aktor.
      *
      * @return array<string, mixed>
      */
@@ -110,8 +176,16 @@ class WarehouseChecklistService
                 );
             }
 
-            $checklist = $this->ensureLocked($order, $actor);
-
+            $checklists = $this->ensureForOrder($order, $actor);
+            $checklist = $checklists->first(
+                fn (WarehouseChecklist $c): bool => $c->items->contains('id', $itemId)
+            );
+            if ($checklist === null) {
+                return $this->error('NOT_FOUND', 'Item checklist tidak ditemukan di lokasi gudang Anda.', 404);
+            }
+            if (! $this->canMutateLocation($actor, (int) $checklist->stock_location_id)) {
+                return $this->error('FORBIDDEN', 'Anda hanya bisa mengubah checklist gudang lokasi Anda.', 403);
+            }
             if ($checklist->isCompleted()) {
                 return $this->error(
                     'CHECKLIST_COMPLETED',
@@ -120,13 +194,10 @@ class WarehouseChecklistService
                 );
             }
 
-            $item = $checklist->items()->lockForUpdate()->find($itemId);
-            if ($item === null) {
-                return $this->error('NOT_FOUND', 'Item checklist tidak ditemukan.', 404);
-            }
-
+            /** @var WarehouseChecklistItem $item */
+            $item = $checklist->items->firstWhere('id', $itemId);
             if ((bool) $item->is_checked === $isChecked) {
-                return ['checklist' => $this->loadDetail($checklist), 'order' => $order, 'idempotent_replay' => true];
+                return ['checklists' => $checklists, 'order' => $order, 'idempotent_replay' => true];
             }
 
             $item->is_checked = $isChecked;
@@ -145,8 +216,10 @@ class WarehouseChecklistService
                 'changes' => [
                     'order_id' => (int) $order->id,
                     'order_number' => $order->order_number,
+                    'stock_location_id' => (int) $checklist->stock_location_id,
+                    'location_label' => $checklist->stockLocation?->label(),
                     'item_id' => (int) $item->id,
-                    'product_id' => (int) $item->product_id,
+                    'product_id' => $item->product_id !== null ? (int) $item->product_id : null,
                     'item_code_snapshot' => $item->item_code_snapshot,
                     'input_quantity' => (int) $item->input_quantity,
                     'input_unit' => $item->input_unit,
@@ -156,14 +229,17 @@ class WarehouseChecklistService
                 'user_agent' => $userAgent,
             ]);
 
-            return ['checklist' => $this->loadDetail($checklist), 'order' => $order, 'idempotent_replay' => false];
+            return [
+                'checklists' => $this->ensureForOrder($order, $actor),
+                'order' => $order,
+                'idempotent_replay' => false,
+            ];
         }, 3);
     }
 
     /**
-     * Tandai checklist selesai. Semua item wajib tercentang; memanggil
-     * ulang saat sudah selesai adalah idempoten (tanpa audit/notifikasi
-     * baru).
+     * Tandai checklist lokasi aktor selesai. Semua item lokasi itu
+     * wajib tercentang; lokasi lain tidak ikut selesai.
      *
      * @return array<string, mixed>
      */
@@ -172,8 +248,9 @@ class WarehouseChecklistService
         User $actor,
         ?string $ipAddress = null,
         ?string $userAgent = null,
+        ?int $stockLocationId = null,
     ): array {
-        return DB::transaction(function () use ($orderId, $actor, $ipAddress, $userAgent): array {
+        return DB::transaction(function () use ($orderId, $actor, $ipAddress, $userAgent, $stockLocationId): array {
             $order = Order::query()->with(['items', 'owner'])->lockForUpdate()->find($orderId);
             if ($order === null || (int) $order->store_id !== (int) $actor->store_id) {
                 return $this->error('NOT_FOUND', 'Pesanan tidak ditemukan.', 404);
@@ -187,17 +264,24 @@ class WarehouseChecklistService
                 );
             }
 
-            $checklist = $this->ensureLocked($order, $actor);
+            $checklist = $this->targetChecklist($order, $actor, $stockLocationId);
+            if ($checklist === null) {
+                return $this->error('NOT_FOUND', 'Checklist tidak ditemukan di lokasi gudang Anda.', 404);
+            }
 
             if ($checklist->isCompleted()) {
-                return ['checklist' => $this->loadDetail($checklist), 'order' => $order, 'idempotent_replay' => true];
+                return [
+                    'checklists' => $this->ensureForOrder($order, $actor),
+                    'order' => $order,
+                    'idempotent_replay' => true,
+                ];
             }
 
             $total = $checklist->items()->count();
             $checked = $checklist->items()->where('is_checked', true)->count();
 
             if ($total === 0) {
-                return $this->error('CHECKLIST_EMPTY', 'Pesanan tidak memiliki item untuk dicek.', 422);
+                return $this->error('CHECKLIST_EMPTY', 'Pesanan tidak memiliki item untuk dicek di lokasi ini.', 422);
             }
             if ($checked < $total) {
                 return $this->error(
@@ -213,6 +297,8 @@ class WarehouseChecklistService
             $checklist->completed_at = now();
             $checklist->save();
 
+            $locationLabel = $checklist->stockLocation?->label() ?? 'Stock Gudang Store';
+
             AuditLog::query()->create([
                 'store_id' => $order->store_id,
                 'actor_id' => $actor->id,
@@ -223,14 +309,16 @@ class WarehouseChecklistService
                     'order_id' => (int) $order->id,
                     'order_number' => $order->order_number,
                     'order_status' => $order->status,
+                    'stock_location_id' => (int) $checklist->stock_location_id,
+                    'location_label' => $locationLabel,
                     'total_items' => $total,
                 ],
                 'ip_address' => $ipAddress,
                 'user_agent' => $userAgent,
             ]);
 
-            $dedupeSuffix = $checklist->completed_at->timestamp;
-            $body = "Checklist gudang pesanan {$order->order_number} untuk {$order->customer_name_snapshot} "
+            $dedupeSuffix = $checklist->id.':'.$checklist->completed_at->timestamp;
+            $body = "Checklist {$locationLabel} pesanan {$order->order_number} untuk {$order->customer_name_snapshot} "
                 ."selesai dicek oleh {$actor->name} ({$total} item).";
 
             $this->notifications->notifyAdmins(
@@ -259,13 +347,16 @@ class WarehouseChecklistService
                 storeId: (int) $order->store_id,
             );
 
-            return ['checklist' => $this->loadDetail($checklist), 'order' => $order, 'idempotent_replay' => false];
+            return [
+                'checklists' => $this->ensureForOrder($order, $actor),
+                'order' => $order,
+                'idempotent_replay' => false,
+            ];
         }, 3);
     }
 
     /**
-     * Buka lagi checklist yang sudah selesai (mis. salah centang).
-     * Idempoten bila belum selesai.
+     * Buka lagi checklist lokasi aktor yang sudah selesai.
      *
      * @return array<string, mixed>
      */
@@ -274,8 +365,9 @@ class WarehouseChecklistService
         User $actor,
         ?string $ipAddress = null,
         ?string $userAgent = null,
+        ?int $stockLocationId = null,
     ): array {
-        return DB::transaction(function () use ($orderId, $actor, $ipAddress, $userAgent): array {
+        return DB::transaction(function () use ($orderId, $actor, $ipAddress, $userAgent, $stockLocationId): array {
             $order = Order::query()->with('items')->lockForUpdate()->find($orderId);
             if ($order === null || (int) $order->store_id !== (int) $actor->store_id) {
                 return $this->error('NOT_FOUND', 'Pesanan tidak ditemukan.', 404);
@@ -289,10 +381,17 @@ class WarehouseChecklistService
                 );
             }
 
-            $checklist = $this->ensureLocked($order, $actor);
+            $checklist = $this->targetChecklist($order, $actor, $stockLocationId);
+            if ($checklist === null) {
+                return $this->error('NOT_FOUND', 'Checklist tidak ditemukan di lokasi gudang Anda.', 404);
+            }
 
             if (! $checklist->isCompleted()) {
-                return ['checklist' => $this->loadDetail($checklist), 'order' => $order, 'idempotent_replay' => true];
+                return [
+                    'checklists' => $this->ensureForOrder($order, $actor),
+                    'order' => $order,
+                    'idempotent_replay' => true,
+                ];
             }
 
             $previousCompletedBy = $checklist->completed_by;
@@ -312,6 +411,8 @@ class WarehouseChecklistService
                 'changes' => [
                     'order_id' => (int) $order->id,
                     'order_number' => $order->order_number,
+                    'stock_location_id' => (int) $checklist->stock_location_id,
+                    'location_label' => $checklist->stockLocation?->label(),
                     'previous_completed_by' => $previousCompletedBy,
                     'previous_completed_at' => $previousCompletedAt,
                 ],
@@ -324,31 +425,36 @@ class WarehouseChecklistService
                 exceptUserId: (int) $actor->id,
                 type: 'warehouse_checklist.reopened',
                 title: 'Checklist gudang dibuka lagi',
-                body: "Checklist gudang pesanan {$order->order_number} dibuka lagi oleh {$actor->name}.",
+                body: "Checklist {$checklist->stockLocation?->label()} pesanan {$order->order_number} dibuka lagi oleh {$actor->name}.",
                 targetType: 'order',
                 targetId: (int) $order->id,
                 targetPath: "/admin/checklist-gudang/{$order->id}",
-                dedupeKey: 'warehouse_checklist:'.$order->id.':reopened:'.now()->timestamp,
+                dedupeKey: 'warehouse_checklist:'.$checklist->id.':reopened:'.now()->timestamp,
             );
 
-            return ['checklist' => $this->loadDetail($checklist), 'order' => $order, 'idempotent_replay' => false];
+            return [
+                'checklists' => $this->ensureForOrder($order, $actor),
+                'order' => $order,
+                'idempotent_replay' => false,
+            ];
         }, 3);
     }
 
     /**
-     * Ringkasan checklist satu pesanan untuk daftar (tanpa item).
-     * Tanpa harga/total pesanan: gudang tidak perlu melihat nilai uang.
+     * Ringkasan checklist satu pesanan untuk daftar. Field `checklist`
+     * adalah agregat lokasi yang terlihat aktor (kompatibel frontend
+     * lama); `checklists` rincian per lokasi.
      *
+     * @param  Collection<int, WarehouseChecklist>  $checklists
      * @return array<string, mixed>
      */
-    public function summaryArray(Order $order, ?WarehouseChecklist $checklist): array
+    public function summaryArray(Order $order, Collection $checklists): array
     {
-        $total = $checklist !== null
-            ? (int) ($checklist->items_count ?? $checklist->items()->count())
-            : (int) ($order->items_count ?? $order->items()->count());
-        $checked = $checklist !== null
-            ? (int) ($checklist->checked_items_count ?? $checklist->items()->where('is_checked', true)->count())
-            : 0;
+        $groups = $checklists->map(fn (WarehouseChecklist $c): array => $this->groupSummary($c))->all();
+        $total = (int) collect($groups)->sum('total_items');
+        $checked = (int) collect($groups)->sum('checked_items');
+        $allCompleted = $groups !== []
+            && collect($groups)->every(fn (array $g): bool => $g['status'] === WarehouseChecklist::STATUS_COMPLETED);
 
         return [
             'order_id' => (int) $order->id,
@@ -365,37 +471,55 @@ class WarehouseChecklistService
             'confirmed_at' => $order->confirmed_at?->toIso8601String(),
             'finalized_at' => $order->finalized_at?->toIso8601String(),
             'checklist' => [
-                'id' => $checklist?->id !== null ? (int) $checklist->id : null,
-                'status' => $checklist?->status ?? WarehouseChecklist::STATUS_PENDING,
+                'id' => count($groups) === 1 ? $groups[0]['id'] : null,
+                'status' => $allCompleted
+                    ? WarehouseChecklist::STATUS_COMPLETED
+                    : ($checked > 0 ? WarehouseChecklist::STATUS_IN_PROGRESS : WarehouseChecklist::STATUS_PENDING),
                 'total_items' => $total,
                 'checked_items' => $checked,
-                'completed_by' => $checklist !== null && $checklist->relationLoaded('completer') && $checklist->completer ? [
-                    'id' => (int) $checklist->completer->id,
-                    'name' => $checklist->completer->name,
-                    'username' => $checklist->completer->username,
-                ] : ($checklist?->completed_by !== null ? ['id' => (int) $checklist->completed_by] : null),
-                'completed_at' => $checklist?->completed_at?->toIso8601String(),
+                'completed_by' => count($groups) === 1 ? $groups[0]['completed_by'] : null,
+                'completed_at' => $allCompleted
+                    ? collect($groups)->max('completed_at')
+                    : null,
             ],
+            'checklists' => $groups,
             'created_at' => $order->created_at?->toIso8601String(),
             'updated_at' => $order->updated_at?->toIso8601String(),
         ];
     }
 
     /**
-     * Detail checklist + item untuk halaman detail gudang/admin.
+     * Detail checklist berkelompok per lokasi ambil. `items` adalah
+     * gabungan item lokasi terlihat aktor (kompatibel frontend lama);
+     * `groups` memisahkannya per lokasi dengan keterangan label.
      *
+     * @param  Collection<int, WarehouseChecklist>  $checklists
      * @return array<string, mixed>
      */
-    public function detailArray(Order $order, WarehouseChecklist $checklist): array
+    public function detailArray(Order $order, Collection $checklists): array
     {
-        $checklist->loadMissing(['items.checker', 'completer']);
         $order->loadMissing(['owner', 'sale:id,order_id,sale_number']);
 
-        $summary = $this->summaryArray($order, $checklist);
-        $summary['checklist']['total_items'] = $checklist->items->count();
-        $summary['checklist']['checked_items'] = $checklist->items->where('is_checked', true)->count();
-        $summary['items'] = $checklist->items
-            ->map(fn (WarehouseChecklistItem $item): array => $item->toApiArray())
+        $summary = $this->summaryArray($order, $checklists);
+        $summary['groups'] = $checklists->map(function (WarehouseChecklist $checklist): array {
+            $checklist->loadMissing(['items.checker', 'completer', 'stockLocation']);
+            $location = $checklist->stockLocation;
+
+            return [
+                'location' => [
+                    'id' => $location !== null ? (int) $location->id : (int) $checklist->stock_location_id,
+                    'name' => $location?->name,
+                    'type' => $location?->type,
+                    'label' => $location?->label(),
+                ],
+                'checklist' => $this->groupSummary($checklist),
+                'items' => $checklist->items
+                    ->map(fn (WarehouseChecklistItem $item): array => $item->toApiArray())
+                    ->all(),
+            ];
+        })->all();
+        $summary['items'] = collect($summary['groups'])
+            ->flatMap(fn (array $group): array => $group['items'])
             ->all();
         $summary['notes'] = $order->notes;
 
@@ -403,54 +527,200 @@ class WarehouseChecklistService
     }
 
     /**
-     * ensure + sync di dalam transaksi pemanggil yang sudah mengunci
-     * baris pesanan.
+     * @return array<string, mixed>
      */
-    private function ensureLocked(Order $order, ?User $actor): WarehouseChecklist
+    private function groupSummary(WarehouseChecklist $checklist): array
     {
-        $checklist = WarehouseChecklist::query()
-            ->where('order_id', $order->id)
-            ->lockForUpdate()
-            ->first();
+        $checklist->loadMissing(['items', 'completer', 'stockLocation']);
+        $location = $checklist->stockLocation;
 
-        if ($checklist === null) {
-            $checklist = WarehouseChecklist::query()->create([
-                'store_id' => $order->store_id,
-                'order_id' => $order->id,
-                'status' => WarehouseChecklist::STATUS_PENDING,
-            ]);
-        }
-
-        $this->syncItems($order, $checklist, $actor);
-
-        return $checklist;
+        return [
+            'id' => (int) $checklist->id,
+            'location' => [
+                'id' => $location !== null ? (int) $location->id : (int) $checklist->stock_location_id,
+                'name' => $location?->name,
+                'type' => $location?->type,
+                'label' => $location?->label(),
+            ],
+            'status' => $checklist->status,
+            'total_items' => $checklist->items->count(),
+            'checked_items' => $checklist->items->where('is_checked', true)->count(),
+            'completed_by' => $checklist->relationLoaded('completer') && $checklist->completer ? [
+                'id' => (int) $checklist->completer->id,
+                'name' => $checklist->completer->name,
+                'username' => $checklist->completer->username,
+            ] : ($checklist->completed_by !== null ? ['id' => (int) $checklist->completed_by] : null),
+            'completed_at' => $checklist->completed_at?->toIso8601String(),
+        ];
     }
 
-    private function syncItems(Order $order, WarehouseChecklist $checklist, ?User $actor): void
+    private function targetChecklist(Order $order, User $actor, ?int $stockLocationId): ?WarehouseChecklist
     {
-        $orderItems = $order->relationLoaded('items') ? $order->items : $order->items()->get();
-        $existingByProduct = $checklist->items()->lockForUpdate()->get()->keyBy('product_id');
-        $seenProductIds = [];
-        $changed = false;
+        $checklists = $this->ensureForOrder($order, $actor);
 
-        foreach ($orderItems as $orderItem) {
-            $productId = (int) $orderItem->product_id;
-            $seenProductIds[] = $productId;
-            /** @var WarehouseChecklistItem|null $existing */
-            $existing = $existingByProduct->get($productId);
+        if ($stockLocationId !== null) {
+            if (! $this->canMutateLocation($actor, $stockLocationId)) {
+                return null;
+            }
 
-            if ($existing === null) {
-                WarehouseChecklistItem::query()->create([
-                    'store_id' => $order->store_id,
-                    'warehouse_checklist_id' => $checklist->id,
-                    'order_item_id' => $orderItem->id,
-                    'product_id' => $productId,
+            return $checklists->firstWhere('stock_location_id', $stockLocationId);
+        }
+
+        // Tanpa lokasi eksplisit: checklist lokasi aktor sendiri
+        // (warehouse = store, admin_gudang = gudang luarnya).
+        $visible = $this->visibleLocationIds($actor);
+        if ($visible === null || count($visible) !== 1) {
+            return null;
+        }
+
+        return $checklists->firstWhere('stock_location_id', $visible[0]);
+    }
+
+    /**
+     * Kelompok alokasi pesanan per lokasi: qty pcs per barang di lokasi
+     * itu saja. Tanpa alokasi (data manual lama) seluruh item dianggap
+     * dari lokasi store.
+     *
+     * @return array<int, array{location: StockLocation, items: list<array<string, mixed>>}>
+     */
+    private function allocationGroups(Order $order): array
+    {
+        $allocations = OrderItemStockAllocation::withoutGlobalScopes()
+            ->where('order_id', $order->id)
+            ->whereIn('status', [
+                OrderItemStockAllocation::STATUS_RESERVED,
+                OrderItemStockAllocation::STATUS_CONSUMED,
+            ])
+            ->with('stockLocation')
+            ->orderBy('id')
+            ->get();
+
+        $orderItemsById = $order->items->keyBy('id');
+        $groups = [];
+
+        if ($allocations->isEmpty()) {
+            $storeLocation = $this->stockLocations->ensureStoreLocation((int) $order->store_id);
+            $items = [];
+            foreach ($order->items as $orderItem) {
+                $items[] = [
+                    'order_item_id' => (int) $orderItem->id,
+                    'product_id' => $orderItem->product_id !== null ? (int) $orderItem->product_id : null,
                     'item_code_snapshot' => $orderItem->item_code_snapshot,
                     'product_name_snapshot' => $orderItem->product_name_snapshot,
                     'input_quantity' => (int) $orderItem->input_quantity,
                     'input_unit' => $orderItem->input_unit,
                     'snapshot_pieces_per_box' => (int) $orderItem->snapshot_pieces_per_box,
                     'total_pieces' => (int) $orderItem->total_pieces,
+                ];
+            }
+            if ($items !== []) {
+                $groups[(int) $storeLocation->id] = [
+                    'location' => $storeLocation,
+                    'items' => $items,
+                ];
+            }
+
+            return $groups;
+        }
+
+        foreach ($allocations as $allocation) {
+            $location = $allocation->stockLocation;
+            if ($location === null) {
+                continue;
+            }
+            $locationId = (int) $location->id;
+            $groups[$locationId] ??= ['location' => $location, 'items' => []];
+
+            $key = $allocation->product_id !== null
+                ? 'product:'.$allocation->product_id
+                : 'code:'.$allocation->item_code_snapshot;
+
+            if (! isset($groups[$locationId]['items'][$key])) {
+                $orderItem = $allocation->order_item_id !== null
+                    ? $orderItemsById->get($allocation->order_item_id)
+                    : null;
+                $groups[$locationId]['items'][$key] = [
+                    'order_item_id' => $allocation->order_item_id !== null ? (int) $allocation->order_item_id : null,
+                    'product_id' => $allocation->product_id !== null ? (int) $allocation->product_id : null,
+                    'item_code_snapshot' => $allocation->item_code_snapshot,
+                    'product_name_snapshot' => $allocation->product_name_snapshot,
+                    'snapshot_pieces_per_box' => $orderItem !== null ? (int) $orderItem->snapshot_pieces_per_box : 1,
+                    'order_input_quantity' => $orderItem !== null ? (int) $orderItem->input_quantity : null,
+                    'order_input_unit' => $orderItem?->input_unit,
+                    'order_total_pieces' => $orderItem !== null ? (int) $orderItem->total_pieces : null,
+                    'total_pieces' => 0,
+                ];
+            }
+            $groups[$locationId]['items'][$key]['total_pieces'] += (int) $allocation->quantity_pieces;
+        }
+
+        // Urutan lokasi: store dulu, lalu gudang luar urut dibuat.
+        uasort($groups, function (array $a, array $b): int {
+            $rankA = $a['location']->isStore() ? 0 : 1;
+            $rankB = $b['location']->isStore() ? 0 : 1;
+
+            return [$rankA, (int) $a['location']->id] <=> [$rankB, (int) $b['location']->id];
+        });
+
+        foreach ($groups as $locationId => $group) {
+            $items = [];
+            foreach ($group['items'] as $item) {
+                // Qty lokasi sama persis dengan baris pesanan: tampilkan
+                // satuan asal (mis. 2 box). Split antar lokasi: qty
+                // lokasi dalam pcs agar tidak menyesatkan.
+                $isWholeLine = $item['order_total_pieces'] !== null
+                    && (int) $item['total_pieces'] === (int) $item['order_total_pieces'];
+                $items[] = [
+                    'order_item_id' => $item['order_item_id'],
+                    'product_id' => $item['product_id'],
+                    'item_code_snapshot' => $item['item_code_snapshot'],
+                    'product_name_snapshot' => $item['product_name_snapshot'],
+                    'input_quantity' => $isWholeLine ? (int) $item['order_input_quantity'] : (int) $item['total_pieces'],
+                    'input_unit' => $isWholeLine ? (string) $item['order_input_unit'] : 'pcs',
+                    'snapshot_pieces_per_box' => (int) $item['snapshot_pieces_per_box'],
+                    'total_pieces' => (int) $item['total_pieces'],
+                ];
+            }
+            $groups[$locationId]['items'] = $items;
+        }
+
+        return $groups;
+    }
+
+    /**
+     * @param  list<array<string, mixed>>  $desiredItems
+     */
+    private function syncItems(Order $order, WarehouseChecklist $checklist, array $desiredItems, ?User $actor): void
+    {
+        $existing = $checklist->items()->lockForUpdate()->get();
+        $existingByKey = $existing->keyBy(
+            fn (WarehouseChecklistItem $item): string => $item->product_id !== null
+                ? 'product:'.$item->product_id
+                : 'code:'.$item->item_code_snapshot
+        );
+        $seenKeys = [];
+        $changed = false;
+
+        foreach ($desiredItems as $desired) {
+            $key = $desired['product_id'] !== null
+                ? 'product:'.$desired['product_id']
+                : 'code:'.$desired['item_code_snapshot'];
+            $seenKeys[] = $key;
+            /** @var WarehouseChecklistItem|null $item */
+            $item = $existingByKey->get($key);
+
+            if ($item === null) {
+                WarehouseChecklistItem::query()->create([
+                    'store_id' => $order->store_id,
+                    'warehouse_checklist_id' => $checklist->id,
+                    'order_item_id' => $desired['order_item_id'],
+                    'product_id' => $desired['product_id'],
+                    'item_code_snapshot' => $desired['item_code_snapshot'],
+                    'product_name_snapshot' => $desired['product_name_snapshot'],
+                    'input_quantity' => $desired['input_quantity'],
+                    'input_unit' => $desired['input_unit'],
+                    'snapshot_pieces_per_box' => $desired['snapshot_pieces_per_box'],
+                    'total_pieces' => $desired['total_pieces'],
                     'is_checked' => false,
                 ]);
                 $changed = true;
@@ -458,38 +728,36 @@ class WarehouseChecklistService
                 continue;
             }
 
-            $snapshotChanged = (int) $existing->input_quantity !== (int) $orderItem->input_quantity
-                || $existing->input_unit !== $orderItem->input_unit
-                || (int) $existing->snapshot_pieces_per_box !== (int) $orderItem->snapshot_pieces_per_box
-                || (int) $existing->total_pieces !== (int) $orderItem->total_pieces
-                || $existing->item_code_snapshot !== $orderItem->item_code_snapshot
-                || $existing->product_name_snapshot !== $orderItem->product_name_snapshot;
+            $snapshotChanged = (int) $item->input_quantity !== (int) $desired['input_quantity']
+                || $item->input_unit !== $desired['input_unit']
+                || (int) $item->snapshot_pieces_per_box !== (int) $desired['snapshot_pieces_per_box']
+                || (int) $item->total_pieces !== (int) $desired['total_pieces']
+                || $item->item_code_snapshot !== $desired['item_code_snapshot']
+                || $item->product_name_snapshot !== $desired['product_name_snapshot'];
 
             if ($snapshotChanged) {
-                // Qty/satuan berubah karena revisi: centang lama tidak
-                // lagi membuktikan qty baru sudah diambil.
-                $existing->fill([
-                    'order_item_id' => $orderItem->id,
-                    'item_code_snapshot' => $orderItem->item_code_snapshot,
-                    'product_name_snapshot' => $orderItem->product_name_snapshot,
-                    'input_quantity' => (int) $orderItem->input_quantity,
-                    'input_unit' => $orderItem->input_unit,
-                    'snapshot_pieces_per_box' => (int) $orderItem->snapshot_pieces_per_box,
-                    'total_pieces' => (int) $orderItem->total_pieces,
+                $item->fill([
+                    'order_item_id' => $desired['order_item_id'],
+                    'item_code_snapshot' => $desired['item_code_snapshot'],
+                    'product_name_snapshot' => $desired['product_name_snapshot'],
+                    'input_quantity' => $desired['input_quantity'],
+                    'input_unit' => $desired['input_unit'],
+                    'snapshot_pieces_per_box' => $desired['snapshot_pieces_per_box'],
+                    'total_pieces' => $desired['total_pieces'],
                     'is_checked' => false,
                     'checked_by' => null,
                     'checked_at' => null,
                 ])->save();
                 $changed = true;
-            } elseif ((int) $existing->order_item_id !== (int) $orderItem->id) {
-                $existing->order_item_id = $orderItem->id;
-                $existing->save();
+            } elseif ((int) ($item->order_item_id ?? 0) !== (int) ($desired['order_item_id'] ?? 0)) {
+                $item->order_item_id = $desired['order_item_id'];
+                $item->save();
             }
         }
 
-        foreach ($existingByProduct as $productId => $existing) {
-            if (! in_array((int) $productId, $seenProductIds, true)) {
-                $existing->delete();
+        foreach ($existingByKey as $key => $item) {
+            if (! in_array($key, $seenKeys, true)) {
+                $item->delete();
                 $changed = true;
             }
         }
@@ -511,6 +779,7 @@ class WarehouseChecklistService
                 'changes' => [
                     'order_id' => (int) $order->id,
                     'order_number' => $order->order_number,
+                    'stock_location_id' => (int) $checklist->stock_location_id,
                     'previous_completed_by' => $previousCompletedBy,
                     'previous_completed_at' => $previousCompletedAt,
                 ],
@@ -539,7 +808,7 @@ class WarehouseChecklistService
 
     private function loadDetail(WarehouseChecklist $checklist): WarehouseChecklist
     {
-        return $checklist->load(['items.checker', 'completer']);
+        return $checklist->load(['items.checker', 'completer', 'stockLocation']);
     }
 
     /**

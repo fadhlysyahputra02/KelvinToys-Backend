@@ -10,6 +10,7 @@ use App\Models\Product;
 use App\Models\Sale;
 use App\Models\SaleItem;
 use App\Models\SalePayment;
+use App\Models\OrderItemStockAllocation;
 use App\Models\StockMovement;
 use App\Models\StockReservation;
 use App\Models\User;
@@ -27,6 +28,7 @@ class FinalizationService
 {
     public function __construct(
         private readonly AppNotificationService $notifications,
+        private readonly StockLocationService $stockLocations,
     ) {}
 
     /**
@@ -346,6 +348,8 @@ class FinalizationService
 
                     StockMovement::query()->create([
                         'product_id' => $product->id,
+                        'item_code_snapshot' => $product->item_code,
+                        'product_name_snapshot' => $product->name,
                         'stock_bucket' => StockMovement::BUCKET_SELLABLE,
                         'movement_type' => 'sale',
                         'quantity_delta' => -((int) $item->total_pieces),
@@ -363,6 +367,10 @@ class FinalizationService
                         'order_finalized',
                     );
                 }
+
+                // Stok fisik + reservasi tiap lokasi asal alokasi
+                // berkurang; alokasi menjadi consumed untuk retur.
+                $this->stockLocations->consumeOrderAllocations((int) $order->id);
 
                 $order->status = Order::STATUS_FINALIZED;
                 $order->finalized_at = $now;
@@ -462,12 +470,28 @@ class FinalizationService
         // Gudang: pembayaran terkonfirmasi/final. Dilewati bila checklist
         // sudah selesai sejak tahap confirmed agar tidak jadi pekerjaan
         // ganda. Tanpa nilai uang.
-        $checklistCompleted = WarehouseChecklist::withoutGlobalScopes()
+        // Per lokasi ambil: hanya gudang yang checklistnya belum
+        // selesai yang diingatkan (checklist store selesai tidak
+        // membungkam pengingat gudang luar, dan sebaliknya).
+        $involvedLocationIds = OrderItemStockAllocation::withoutGlobalScopes()
+            ->where('order_id', $order->id)
+            ->whereIn('status', [
+                OrderItemStockAllocation::STATUS_RESERVED,
+                OrderItemStockAllocation::STATUS_CONSUMED,
+            ])
+            ->distinct()
+            ->pluck('stock_location_id')
+            ->map(fn ($id): int => (int) $id)
+            ->all();
+        $completedLocationIds = WarehouseChecklist::withoutGlobalScopes()
             ->where('order_id', $order->id)
             ->where('status', WarehouseChecklist::STATUS_COMPLETED)
-            ->exists();
-        if (! $checklistCompleted) {
-            $this->notifications->notifyWarehouseUsers(
+            ->pluck('stock_location_id')
+            ->map(fn ($id): int => (int) $id)
+            ->all();
+        $pendingLocationIds = array_values(array_diff($involvedLocationIds, $completedLocationIds));
+        if ($involvedLocationIds === [] || $pendingLocationIds !== []) {
+            $this->notifications->notifyWarehouseLocationUsers(
                 storeId: (int) $order->store_id,
                 exceptUserId: (int) $actor->id,
                 type: 'warehouse_checklist.ready',
@@ -478,6 +502,8 @@ class FinalizationService
                 targetId: (int) $order->id,
                 targetPath: "/gudang/checklist/{$order->id}",
                 dedupeKey: "warehouse_checklist:{$order->id}:ready:finalized",
+                orderId: (int) $order->id,
+                locationIds: $involvedLocationIds === [] ? null : $pendingLocationIds,
             );
         }
 
