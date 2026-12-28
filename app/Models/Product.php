@@ -4,6 +4,7 @@ namespace App\Models;
 
 use App\Models\Concerns\BelongsToStore;
 use Illuminate\Database\Eloquent\Model;
+use App\Services\StockLocationService;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\SoftDeletes;
 
@@ -46,6 +47,28 @@ class Product extends Model
             'version' => 'integer',
             'inventory_revision' => 'integer',
         ];
+    }
+
+    public function stockLocationRows(): HasMany
+    {
+        return $this->hasMany(ProductStockLocation::class);
+    }
+
+    public function stockAllocations(): HasMany
+    {
+        return $this->hasMany(OrderItemStockAllocation::class);
+    }
+
+    /**
+     * Rincian stok per lokasi: [{id, name, type, label, quantity_pieces,
+     * reserved_pieces, held_pieces, available_pieces}], store dulu lalu
+     * gudang luar urut dibuat.
+     *
+     * @return list<array<string, mixed>>
+     */
+    public function stockLocationsPayload(): array
+    {
+        return app(StockLocationService::class)->payloadForProduct($this);
     }
 
     public function activeTemporaryHolds(): HasMany
@@ -96,6 +119,9 @@ class Product extends Model
             'selling_price_box' => (string) $this->selling_price_box,
             'is_active' => (bool) $this->is_active,
             'version' => (int) $this->version,
+            'stock_locations' => $this->stockLocationsPayload(),
+            'total_quantity_pieces' => (int) $this->sellable_stock,
+            'total_available_pieces' => max(0, $this->availableStock()),
             'created_at' => $this->created_at?->toIso8601String(),
             'updated_at' => $this->updated_at?->toIso8601String(),
         ];
@@ -128,6 +154,9 @@ class Product extends Model
             'reserved_stock' => (int) $this->reserved_stock,
             'temp_reserved_stock' => $tempHold,
             'available_stock' => $this->availableStock($tempHold),
+            'stock_locations' => $this->stockLocationsPayload(),
+            'total_quantity_pieces' => (int) $this->sellable_stock,
+            'total_available_pieces' => max(0, $this->availableStock($tempHold)),
             'inventory_revision' => (int) ($this->inventory_revision ?? 1),
             'is_active' => (bool) $this->is_active,
         ];
@@ -139,8 +168,35 @@ class Product extends Model
      *
      * @return array<string, mixed>
      */
-    public function toWarehouseInventoryArray(): array
+    public function toWarehouseInventoryArray(?StockLocation $location = null): array
     {
+        if ($location !== null) {
+            // Gudang lama = lokasi store, admin_gudang = gudang luarnya:
+            // angka qty yang tampil hanya qty lokasi itu.
+            $entry = collect($this->stockLocationsPayload())
+                ->firstWhere('id', (int) $location->id);
+
+            return [
+                'id' => $this->id,
+                'item_code' => $this->item_code,
+                'name' => $this->name,
+                'pieces_per_box' => (int) $this->pieces_per_box,
+                'sellable_stock' => (int) ($entry['quantity_pieces'] ?? 0),
+                'quantity_pieces' => (int) ($entry['quantity_pieces'] ?? 0),
+                'reserved_stock' => (int) ($entry['reserved_pieces'] ?? 0),
+                'temp_reserved_stock' => (int) ($entry['held_pieces'] ?? 0),
+                'available_stock' => (int) ($entry['available_pieces'] ?? 0),
+                'available_pieces' => (int) ($entry['available_pieces'] ?? 0),
+                'unsellable_stock' => (int) $this->unsellable_stock,
+                'stock_location' => $location->toApiArray(),
+                'stock_locations' => $entry !== null ? [$entry] : [],
+                'is_active' => (bool) $this->is_active,
+                'version' => (int) $this->version,
+                'inventory_revision' => (int) ($this->inventory_revision ?? 1),
+                'updated_at' => $this->updated_at?->toIso8601String(),
+            ];
+        }
+
         $tempHold = $this->activeTemporaryHeldStock();
 
         return [
@@ -184,18 +240,14 @@ class Product extends Model
             'return_pending_inspection_stock' => (int) ($this->return_pending_inspection_stock ?? 0),
             'latest_cost_piece' => $this->latest_cost_piece !== null ? (string) $this->latest_cost_piece : null,
             'has_stock_history' => (bool) $this->has_stock_history,
-            'can_delete' => (int) $this->sellable_stock === 0
-                && (int) $this->reserved_stock === 0
-                && (int) $this->unsellable_stock === 0
-                && (int) ($this->return_pending_inspection_stock ?? 0) === 0
-                && ! (bool) $this->has_stock_history,
-            'delete_block_reason' => ((int) $this->sellable_stock !== 0
-                || (int) $this->reserved_stock !== 0
-                || (int) $this->unsellable_stock !== 0
-                || (int) ($this->return_pending_inspection_stock ?? 0) !== 0
-                || (bool) $this->has_stock_history)
-                ? 'Barang sudah memiliki stok atau riwayat penggunaan.'
-                : null,
+            // Hard delete permanen boleh meski ada stok/riwayat; hanya
+            // ditolak bila masih ada pesanan aktif draft/confirmed atau
+            // retur menunggu inspeksi (dicek ProductDeleteService).
+            'can_delete' => true,
+            'delete_block_reason' => null,
+            'stock_locations' => $this->stockLocationsPayload(),
+            'total_quantity_pieces' => (int) $this->sellable_stock,
+            'total_available_pieces' => max(0, $this->availableStock($tempHold)),
             'is_active' => (bool) $this->is_active,
             'version' => (int) $this->version,
             'inventory_revision' => (int) ($this->inventory_revision ?? 1),

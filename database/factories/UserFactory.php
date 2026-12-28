@@ -38,6 +38,44 @@ class UserFactory extends Factory
         ];
     }
 
+    /**
+     * Akun karyawan factory selalu punya baris pivot sesuai
+     * role/aksesnya, sama seperti akun yang dibuat lewat API.
+     * Administrator tidak masuk pivot.
+     */
+    public function configure(): static
+    {
+        return $this->afterCreating(function (User $user): void {
+            if (in_array($user->role, User::EMPLOYEE_ACCESSES, true)
+                && $user->accessRecords()->doesntExist()) {
+                $user->syncAccesses(
+                    [$user->role],
+                    $user->stock_location_id !== null ? (int) $user->stock_location_id : null,
+                );
+            }
+        });
+    }
+
+    /**
+     * Akun karyawan multi-akses, mis. ['sales', 'warehouse'] atau
+     * ['sales', 'admin_gudang'] dengan gudang luarnya.
+     *
+     * @param  list<string>  $accesses
+     */
+    public function accesses(array $accesses, ?int $stockLocationId = null): static
+    {
+        $normalized = User::normalizeAccesses($accesses);
+
+        return $this->state(fn (array $attributes) => [
+            'role' => User::primaryRoleFor($normalized),
+            'stock_location_id' => in_array(User::ROLE_ADMIN_GUDANG, $normalized, true)
+                ? $stockLocationId
+                : null,
+        ])->afterCreating(function (User $user) use ($normalized, $stockLocationId): void {
+            $user->syncAccesses($normalized, $stockLocationId);
+        });
+    }
+
     public function administrator(): static
     {
         return $this->state(fn (array $attributes) => [
@@ -56,6 +94,14 @@ class UserFactory extends Factory
     {
         return $this->state(fn (array $attributes) => [
             'role' => User::ROLE_WAREHOUSE,
+        ]);
+    }
+
+    public function adminGudang(?int $stockLocationId = null): static
+    {
+        return $this->state(fn (array $attributes) => [
+            'role' => User::ROLE_ADMIN_GUDANG,
+            'stock_location_id' => $stockLocationId,
         ]);
     }
 

@@ -13,9 +13,9 @@ use Illuminate\Http\Request;
 use Illuminate\Validation\Rule;
 
 /**
- * Checklist gudang. Daftar/detail boleh dilihat gudang dan admin
- * (admin memantau status); centang/selesai/buka lagi hanya gudang
- * (ditegakkan middleware role pada route mutasi).
+ * Checklist gudang per lokasi ambil. Daftar/detail: warehouse hanya
+ * lokasi store, admin_gudang hanya gudang luarnya, admin memantau
+ * semua lokasi. Centang/selesai/buka lagi hanya gudang lokasi terkait.
  */
 class WarehouseChecklistController extends Controller
 {
@@ -27,6 +27,7 @@ class WarehouseChecklistController extends Controller
     {
         $validated = $request->validate([
             'per_page' => ['nullable', 'integer', 'min:1', 'max:100'],
+            'page' => ['nullable', 'integer', 'min:1'],
             'status' => ['nullable', 'string', Rule::in(['pending', 'completed', 'all'])],
             'search' => ['nullable', 'string', 'max:100'],
         ]);
@@ -35,20 +36,11 @@ class WarehouseChecklistController extends Controller
         $actor = $request->user();
         $status = $validated['status'] ?? 'pending';
         $perPage = (int) ($validated['per_page'] ?? 25);
+        $page = (int) ($validated['page'] ?? 1);
 
         $query = Order::query()
             ->with(['owner', 'sale:id,order_id,sale_number'])
             ->whereIn('status', WarehouseChecklistService::ELIGIBLE_ORDER_STATUSES);
-
-        if ($status === 'pending') {
-            $query->whereDoesntHave('warehouseChecklist', function ($q): void {
-                $q->where('status', WarehouseChecklist::STATUS_COMPLETED);
-            });
-        } elseif ($status === 'completed') {
-            $query->whereHas('warehouseChecklist', function ($q): void {
-                $q->where('status', WarehouseChecklist::STATUS_COMPLETED);
-            });
-        }
 
         if (! empty($validated['search'])) {
             $search = trim((string) $validated['search']);
@@ -66,27 +58,40 @@ class WarehouseChecklistController extends Controller
             $query->orderByDesc('id');
         }
 
-        $paginator = $query->paginate($perPage);
+        // Status checklist dihitung dari lokasi yang terlihat aktor
+        // (warehouse = store, admin_gudang = gudang luarnya, admin =
+        // semua lokasi), jadi penyaringan dilakukan setelah snapshot
+        // checklist tiap pesanan diselaraskan.
+        $summaries = $query->get()
+            ->map(function (Order $order) use ($actor): ?array {
+                $checklists = $this->checklists->ensureForOrder($order, $actor);
+                if ($checklists->isEmpty()) {
+                    return null;
+                }
 
-        // Selaraskan snapshot halaman ini agar progres selalu cocok
-        // dengan item pesanan terkini (termasuk setelah revisi admin).
-        $items = collect($paginator->items())->map(function (Order $order) use ($actor): array {
-            $checklist = $this->checklists->ensureForOrder($order, $actor);
-            $checklist?->loadCount([
-                'items',
-                'items as checked_items_count' => fn ($q) => $q->where('is_checked', true),
-            ]);
+                return $this->checklists->summaryArray($order, $checklists);
+            })
+            ->filter()
+            ->filter(function (array $summary) use ($status): bool {
+                if ($status === 'all') {
+                    return true;
+                }
+                $completed = $summary['checklist']['status'] === WarehouseChecklist::STATUS_COMPLETED;
 
-            return $this->checklists->summaryArray($order, $checklist);
-        })->all();
+                return $status === 'completed' ? $completed : ! $completed;
+            })
+            ->values();
+
+        $total = $summaries->count();
+        $items = $summaries->forPage($page, $perPage)->values()->all();
 
         return ApiResponse::success([
             'items' => $items,
             'pagination' => [
-                'current_page' => $paginator->currentPage(),
-                'per_page' => $paginator->perPage(),
-                'total' => $paginator->total(),
-                'last_page' => $paginator->lastPage(),
+                'current_page' => $page,
+                'per_page' => $perPage,
+                'total' => $total,
+                'last_page' => max(1, (int) ceil($total / $perPage)),
             ],
         ]);
     }
@@ -109,10 +114,17 @@ class WarehouseChecklistController extends Controller
             );
         }
 
-        $checklist = $this->checklists->ensureForOrder($order, $actor);
+        $checklists = $this->checklists->ensureForOrder($order, $actor);
+        if ($checklists->isEmpty()) {
+            return ApiResponse::error(
+                'NOT_FOUND',
+                'Pesanan tidak memiliki checklist di lokasi gudang Anda.',
+                404,
+            );
+        }
 
         return ApiResponse::success([
-            'checklist_detail' => $this->checklists->detailArray($order, $checklist),
+            'checklist_detail' => $this->checklists->detailArray($order, $checklists),
         ]);
     }
 
@@ -139,6 +151,10 @@ class WarehouseChecklistController extends Controller
 
     public function complete(Request $request, int $orderId): JsonResponse
     {
+        $validated = $request->validate([
+            'stock_location_id' => ['nullable', 'integer', 'min:1'],
+        ]);
+
         /** @var User $actor */
         $actor = $request->user();
 
@@ -147,6 +163,7 @@ class WarehouseChecklistController extends Controller
             actor: $actor,
             ipAddress: $request->ip(),
             userAgent: $request->userAgent(),
+            stockLocationId: isset($validated['stock_location_id']) ? (int) $validated['stock_location_id'] : null,
         );
 
         return $this->respond($result);
@@ -154,6 +171,10 @@ class WarehouseChecklistController extends Controller
 
     public function reopen(Request $request, int $orderId): JsonResponse
     {
+        $validated = $request->validate([
+            'stock_location_id' => ['nullable', 'integer', 'min:1'],
+        ]);
+
         /** @var User $actor */
         $actor = $request->user();
 
@@ -162,6 +183,7 @@ class WarehouseChecklistController extends Controller
             actor: $actor,
             ipAddress: $request->ip(),
             userAgent: $request->userAgent(),
+            stockLocationId: isset($validated['stock_location_id']) ? (int) $validated['stock_location_id'] : null,
         );
 
         return $this->respond($result);
@@ -180,11 +202,9 @@ class WarehouseChecklistController extends Controller
 
         /** @var Order $order */
         $order = $result['order'];
-        /** @var WarehouseChecklist $checklist */
-        $checklist = $result['checklist'];
 
         return ApiResponse::success([
-            'checklist_detail' => $this->checklists->detailArray($order, $checklist),
+            'checklist_detail' => $this->checklists->detailArray($order, $result['checklists']),
             'idempotent_replay' => (bool) ($result['idempotent_replay'] ?? false),
         ]);
     }

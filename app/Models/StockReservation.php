@@ -21,6 +21,8 @@ class StockReservation extends Model
         'order_id',
         'order_item_id',
         'product_id',
+        'item_code_snapshot',
+        'product_name_snapshot',
         'owner_id',
         'reserved_pieces',
         'status',

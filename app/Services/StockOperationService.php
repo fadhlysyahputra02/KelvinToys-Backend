@@ -16,6 +16,10 @@ use Illuminate\Support\Str;
 
 class StockOperationService
 {
+    public function __construct(
+        private readonly StockLocationService $stockLocations,
+    ) {}
+
     /**
      * Execute operations A-D: mark_unsellable, receive_unsellable, restore_sellable, write_off_unsellable.
      *
@@ -41,9 +45,13 @@ class StockOperationService
         $correctionOfOperationId = isset($data['correction_of_operation_id'])
             ? (int) $data['correction_of_operation_id']
             : null;
+        $stockLocationId = isset($data['stock_location_id']) && $data['stock_location_id'] !== null
+            ? (int) $data['stock_location_id']
+            : null;
 
         $payloadHash = hash('sha256', (string) json_encode([
             'operation_type' => $operationType,
+            'stock_location_id' => $stockLocationId,
             'product_id' => $productId,
             'input_quantity' => $inputQuantity,
             'input_unit' => $inputUnit,
@@ -65,6 +73,7 @@ class StockOperationService
                 $reason,
                 $externalReference,
                 $correctionOfOperationId,
+                $stockLocationId,
                 $actor,
                 $ipAddress,
                 $userAgent,
@@ -85,6 +94,16 @@ class StockOperationService
 
                 if (! $product->is_active) {
                     return $this->error('PRODUCT_INACTIVE', 'Barang berstatus nonaktif dan tidak dapat diproses.', 422);
+                }
+
+                $location = $this->stockLocations->resolveLocation((int) $product->store_id, $stockLocationId);
+                if ($location === null || ! $location->is_active) {
+                    return $this->error(
+                        'STOCK_LOCATION_INVALID',
+                        'Lokasi stok tidak ditemukan, bukan milik toko ini, atau sedang nonaktif.',
+                        422,
+                        ['stock_location_id' => $stockLocationId],
+                    );
                 }
 
                 if (
@@ -177,11 +196,31 @@ class StockOperationService
                     ],
                 };
 
+                // Pengurangan sellable diambil dari lokasi terpilih,
+                // atau store dulu lalu gudang luar bila tidak dipilih,
+                // tanpa menyentuh bagian ter-reservasi/ter-hold.
+                if ($operationType === StockOperation::TYPE_MARK_UNSELLABLE) {
+                    $locationAvailable = collect($this->stockLocations->availabilityByLocation($product))
+                        ->when($stockLocationId !== null, fn ($c) => $c->where('location.id', $stockLocationId))
+                        ->sum('available_pieces');
+                    if ($locationAvailable < $totalPieces) {
+                        return $this->error(
+                            'INSUFFICIENT_STOCK',
+                            'Stok tersedia di lokasi aktif tidak mencukupi untuk operasi ini.',
+                            422,
+                            ['available' => $locationAvailable, 'requested' => $totalPieces],
+                        );
+                    }
+                }
+
                 $now = now();
                 $operation = StockOperation::query()->create([
                     'operation_number' => 'OPR-'.$now->format('YmdHis').'-'.strtoupper(Str::random(6)),
                     'operation_type' => $operationType,
                     'product_id' => $product->id,
+                    'stock_location_id' => $location->id,
+                    'item_code_snapshot' => $product->item_code,
+                    'product_name_snapshot' => $product->name,
                     'stock_bucket' => $opBucket,
                     'input_quantity' => $inputQuantity,
                     'input_unit' => $inputUnit,
@@ -196,6 +235,13 @@ class StockOperationService
                     'actor_id' => $actor->id,
                     'posted_at' => $now,
                 ]);
+
+                if ($operationType === StockOperation::TYPE_MARK_UNSELLABLE) {
+                    $this->stockLocations->decreaseAvailableQuantity($product, $totalPieces, $stockLocationId);
+                } elseif ($operationType === StockOperation::TYPE_RESTORE_SELLABLE) {
+                    $this->stockLocations->ensureProductRows($product);
+                    $this->stockLocations->addQuantityToLocation($product, (int) $location->id, $totalPieces);
+                }
 
                 $product->sellable_stock = $sellableAfter;
                 $product->unsellable_stock = $unsellableAfter;
@@ -218,6 +264,9 @@ class StockOperationService
                 if ($sellableAfter !== $sellableBefore) {
                     StockMovement::query()->create([
                         'product_id' => $product->id,
+                        'stock_location_id' => $location->id,
+                        'item_code_snapshot' => $product->item_code,
+                        'product_name_snapshot' => $product->name,
                         'stock_bucket' => StockMovement::BUCKET_SELLABLE,
                         'movement_type' => $operationType,
                         'quantity_delta' => $sellableAfter - $sellableBefore,
@@ -234,6 +283,9 @@ class StockOperationService
                 if ($unsellableAfter !== $unsellableBefore) {
                     StockMovement::query()->create([
                         'product_id' => $product->id,
+                        'stock_location_id' => $location->id,
+                        'item_code_snapshot' => $product->item_code,
+                        'product_name_snapshot' => $product->name,
                         'stock_bucket' => StockMovement::BUCKET_UNSELLABLE,
                         'movement_type' => $operationType,
                         'quantity_delta' => $unsellableAfter - $unsellableBefore,
@@ -313,9 +365,15 @@ class StockOperationService
         $correctionOfOperationId = isset($data['correction_of_operation_id'])
             ? (int) $data['correction_of_operation_id']
             : null;
+        // Dengan stock_location_id, counted/expected adalah saldo qty
+        // lokasi itu; tanpa lokasi, saldo total agregat (legacy).
+        $stockLocationId = isset($data['stock_location_id']) && $data['stock_location_id'] !== null
+            ? (int) $data['stock_location_id']
+            : null;
 
         $payloadHash = hash('sha256', (string) json_encode([
             'operation_type' => StockOperation::TYPE_STOCK_ADJUSTMENT,
+            'stock_location_id' => $stockLocationId,
             'product_id' => $productId,
             'stock_bucket' => $stockBucket,
             'counted_physical_qty' => $countedPhysicalQty,
@@ -338,6 +396,7 @@ class StockOperationService
                 $reason,
                 $externalReference,
                 $correctionOfOperationId,
+                $stockLocationId,
                 $actor,
                 $ipAddress,
                 $userAgent,
@@ -360,8 +419,26 @@ class StockOperationService
                     return $this->error('PRODUCT_INACTIVE', 'Barang berstatus nonaktif dan tidak dapat diproses.', 422);
                 }
 
+                $location = $stockLocationId !== null
+                    ? $this->stockLocations->resolveLocation((int) $product->store_id, $stockLocationId)
+                    : null;
+                if ($stockLocationId !== null && ($location === null || ! $location->is_active)) {
+                    return $this->error(
+                        'STOCK_LOCATION_INVALID',
+                        'Lokasi stok tidak ditemukan, bukan milik toko ini, atau sedang nonaktif.',
+                        422,
+                        ['stock_location_id' => $stockLocationId],
+                    );
+                }
+
+                $locationEntry = null;
+                if ($location !== null && $stockBucket === StockMovement::BUCKET_SELLABLE) {
+                    $locationEntry = collect($this->stockLocations->availabilityByLocation($product))
+                        ->firstWhere('location.id', (int) $location->id);
+                }
+
                 $currentBucketBalance = $stockBucket === StockMovement::BUCKET_SELLABLE
-                    ? (int) $product->sellable_stock
+                    ? (int) ($locationEntry['quantity_pieces'] ?? $product->sellable_stock)
                     : (int) $product->unsellable_stock;
 
                 if ((int) $product->version !== $expectedVersion || $currentBucketBalance !== $expectedSystemBalance) {
@@ -384,7 +461,9 @@ class StockOperationService
                     ->active()
                     ->lockForUpdate()
                     ->sum('held_pieces');
-                $totalHeldAndReserved = (int) $product->reserved_stock + $activeTempHolds;
+                $totalHeldAndReserved = $locationEntry !== null
+                    ? (int) $locationEntry['reserved_pieces'] + (int) $locationEntry['held_pieces']
+                    : (int) $product->reserved_stock + $activeTempHolds;
 
                 if ($stockBucket === StockMovement::BUCKET_SELLABLE && $countedPhysicalQty < $totalHeldAndReserved) {
                     return $this->error(
@@ -402,12 +481,35 @@ class StockOperationService
 
                 $delta = $countedPhysicalQty - $currentBucketBalance;
                 $isNoOp = $delta === 0;
+
+                // Penurunan agregat tanpa lokasi diambil store dulu
+                // lalu gudang luar; pastikan tersedia di lokasi aktif.
+                if ($stockBucket === StockMovement::BUCKET_SELLABLE && $location === null && $delta < 0) {
+                    $locationAvailable = collect($this->stockLocations->availabilityByLocation($product))
+                        ->sum('available_pieces');
+                    if ($locationAvailable < -$delta) {
+                        return $this->error(
+                            'ADJUSTMENT_BELOW_RESERVED_STOCK',
+                            'Stok tersedia di lokasi aktif tidak mencukupi untuk penurunan ini. Periksa lokasi nonaktif atau booking terkait.',
+                            422,
+                            ['available_pieces' => $locationAvailable, 'requested_decrease' => -$delta],
+                        );
+                    }
+                }
+
+                $aggregateBalanceBefore = $stockBucket === StockMovement::BUCKET_SELLABLE
+                    ? (int) $product->sellable_stock
+                    : (int) $product->unsellable_stock;
+                $aggregateBalanceAfter = $aggregateBalanceBefore + $delta;
                 $now = now();
 
                 $operation = StockOperation::query()->create([
                     'operation_number' => 'OPR-'.$now->format('YmdHis').'-'.strtoupper(Str::random(6)),
                     'operation_type' => StockOperation::TYPE_STOCK_ADJUSTMENT,
                     'product_id' => $product->id,
+                    'stock_location_id' => $location?->id,
+                    'item_code_snapshot' => $product->item_code,
+                    'product_name_snapshot' => $product->name,
                     'stock_bucket' => $stockBucket,
                     'total_pieces' => abs($delta),
                     'counted_physical_qty' => $countedPhysicalQty,
@@ -426,7 +528,17 @@ class StockOperationService
 
                 if (! $isNoOp) {
                     if ($stockBucket === StockMovement::BUCKET_SELLABLE) {
-                        $product->sellable_stock = $countedPhysicalQty;
+                        if ($location !== null) {
+                            $this->stockLocations->ensureProductRows($product);
+                            $this->stockLocations->addQuantityToLocation($product, (int) $location->id, $delta);
+                        } elseif ($delta > 0) {
+                            $storeLocation = $this->stockLocations->ensureStoreLocation((int) $product->store_id);
+                            $this->stockLocations->ensureProductRows($product);
+                            $this->stockLocations->addQuantityToLocation($product, (int) $storeLocation->id, $delta);
+                        } else {
+                            $this->stockLocations->decreaseAvailableQuantity($product, -$delta);
+                        }
+                        $product->sellable_stock = $aggregateBalanceAfter;
                     } else {
                         $product->unsellable_stock = $countedPhysicalQty;
                     }
@@ -443,11 +555,14 @@ class StockOperationService
 
                     StockMovement::query()->create([
                         'product_id' => $product->id,
+                        'stock_location_id' => $location?->id,
+                        'item_code_snapshot' => $product->item_code,
+                        'product_name_snapshot' => $product->name,
                         'stock_bucket' => $stockBucket,
                         'movement_type' => StockOperation::TYPE_STOCK_ADJUSTMENT,
                         'quantity_delta' => $delta,
-                        'balance_before' => $currentBucketBalance,
-                        'balance_after' => $countedPhysicalQty,
+                        'balance_before' => $aggregateBalanceBefore,
+                        'balance_after' => $aggregateBalanceAfter,
                         'reference_type' => 'stock_operation',
                         'reference_id' => $operation->id,
                         'actor_id' => $actor->id,

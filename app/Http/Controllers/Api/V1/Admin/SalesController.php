@@ -8,49 +8,20 @@ use App\Models\User;
 use App\Services\AppNotificationService;
 use App\Services\SalesLoginLockService;
 use App\Support\ApiResponse;
+use App\Support\UserAccountHistory;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
 
+/**
+ * Pengelolaan akun sales oleh administrator toko yang sama (jalur
+ * lama, tetap backward-compatible). Akun multi-akses yang memegang
+ * akses sales juga terlihat/terkelola di sini; mengubah aksesnya
+ * lewat endpoint karyawan (admin/employees).
+ */
 class SalesController extends Controller
 {
-    /**
-     * Tabel/kolom yang menandai akun sales sudah punya riwayat penting.
-     *
-     * Daftar ini mencakup seluruh foreign key ke `users` yang bersifat
-     * restrict (menghapus user akan ditolak database) ditambah kolom
-     * referensi user tanpa foreign key (`sales_returns.sales_owner_id`)
-     * dan audit log tempat sales menjadi aktor (foreign key-nya
-     * nullOnDelete, tetapi atribusi tindakannya tidak boleh hilang).
-     *
-     * Sengaja TIDAK dihitung sebagai riwayat:
-     * - `audit_logs.target_id` (mis. audit `sales.created`): foreign key
-     *   nullOnDelete dan snapshot nama/username tersimpan di `changes`,
-     *   kalau ini dihitung akun yang dibuat lewat API tidak akan pernah
-     *   bisa dihapus permanen.
-     * - `personal_access_tokens` dan `sessions`: hanya sesi login,
-     *   dicabut/dihapus pada kedua jalur penghapusan.
-     *
-     * @var array<string, list<string>>
-     */
-    private const HISTORY_REFERENCES = [
-        'orders' => ['owner_id', 'confirmed_by', 'last_revised_by', 'cancelled_by', 'finalized_by'],
-        'sales' => ['sales_owner_id', 'finalized_by'],
-        'sale_payments' => ['recorded_by'],
-        'sales_returns' => ['sales_owner_id', 'created_by'],
-        'sales_return_refunds' => ['recorded_by'],
-        'sales_return_inspections' => ['inspected_by'],
-        'stock_reservations' => ['owner_id', 'released_by'],
-        'stock_holds' => ['owner_id'],
-        'stock_receipts' => ['created_by'],
-        'stock_movements' => ['actor_id'],
-        'stock_operations' => ['actor_id'],
-        'product_cost_histories' => ['actor_id'],
-        'idempotency_keys' => ['actor_id'],
-        'audit_logs' => ['actor_id'],
-    ];
-
     public function __construct(
         private readonly AppNotificationService $notifications,
         private readonly SalesLoginLockService $loginLock,
@@ -69,8 +40,9 @@ class SalesController extends Controller
 
         $perPage = (int) ($validated['per_page'] ?? 15);
         $query = User::query()
+            ->with('accessRecords')
             ->where('store_id', $actor->store_id)
-            ->where('role', User::ROLE_SALES)
+            ->withAccess(User::ROLE_SALES)
             ->orderByDesc('id');
 
         if (! empty($validated['search'])) {
@@ -120,6 +92,7 @@ class SalesController extends Controller
             $user->is_active = array_key_exists('is_active', $validated) ? (bool) $validated['is_active'] : true;
             $user->auth_version = 1;
             $user->save();
+            $user->syncAccesses([User::ROLE_SALES]);
 
             AuditLog::query()->create([
                 'actor_id' => $actor->id,
@@ -130,6 +103,7 @@ class SalesController extends Controller
                         'name' => $user->name,
                         'username' => $user->username,
                         'role' => $user->role,
+                        'accesses' => $user->accessList(),
                         'is_active' => $user->is_active,
                     ],
                 ],
@@ -169,7 +143,7 @@ class SalesController extends Controller
         $sales = DB::transaction(function () use ($id, $validated, $actor, $request): User {
             $user = User::query()
                 ->where('store_id', $actor->store_id)
-                ->where('role', User::ROLE_SALES)
+                ->withAccess(User::ROLE_SALES)
                 ->lockForUpdate()
                 ->findOrFail($id);
 
@@ -210,7 +184,7 @@ class SalesController extends Controller
         $sales = DB::transaction(function () use ($id, $newStatus, $actor, $request): User {
             $user = User::query()
                 ->where('store_id', $actor->store_id)
-                ->where('role', User::ROLE_SALES)
+                ->withAccess(User::ROLE_SALES)
                 ->lockForUpdate()
                 ->findOrFail($id);
 
@@ -275,7 +249,7 @@ class SalesController extends Controller
         DB::transaction(function () use ($id, $validated, $actor, $request): void {
             $user = User::query()
                 ->where('store_id', $actor->store_id)
-                ->where('role', User::ROLE_SALES)
+                ->withAccess(User::ROLE_SALES)
                 ->lockForUpdate()
                 ->findOrFail($id);
 
@@ -311,7 +285,8 @@ class SalesController extends Controller
      * Sales toko lain, administrator, dan diri sendiri tidak ditemukan
      * oleh query ini (404), sama seperti endpoint sales lainnya.
      *
-     * Dua jalur berdasarkan riwayat (lihat HISTORY_REFERENCES):
+     * Dua jalur berdasarkan riwayat (lihat UserAccountHistory, gabungan
+     * riwayat semua akses akun):
      * - Tanpa riwayat: akun dihapus permanen beserta token/sesinya.
      * - Berriwayat: akun tidak dihapus agar histori transaksi/pesanan/
      *   audit tetap utuh; akun dinonaktifkan, `auth_version` dinaikkan,
@@ -327,7 +302,7 @@ class SalesController extends Controller
         $result = DB::transaction(function () use ($id, $actor, $request): array {
             $user = User::query()
                 ->where('store_id', $actor->store_id)
-                ->where('role', User::ROLE_SALES)
+                ->withAccess(User::ROLE_SALES)
                 ->lockForUpdate()
                 ->findOrFail($id);
 
@@ -336,11 +311,13 @@ class SalesController extends Controller
                 'name' => $user->name,
                 'username' => $user->username,
                 'role' => $user->role,
+                'accesses' => $user->accessList(),
+                'stock_location_id' => $user->stock_location_id !== null ? (int) $user->stock_location_id : null,
                 'is_active' => (bool) $user->is_active,
                 'store_id' => $user->store_id !== null ? (int) $user->store_id : null,
             ];
 
-            $hasHistory = $this->hasHistory((int) $user->id);
+            $hasHistory = UserAccountHistory::hasHistory((int) $user->id);
 
             // Cabut seluruh sesi pada kedua jalur.
             $this->loginLock->revokeAllSessions($user);
@@ -433,24 +410,5 @@ class SalesController extends Controller
         });
 
         return ApiResponse::success($result);
-    }
-
-    private function hasHistory(int $userId): bool
-    {
-        foreach (self::HISTORY_REFERENCES as $table => $columns) {
-            $exists = DB::table($table)
-                ->where(function ($query) use ($columns, $userId): void {
-                    foreach ($columns as $column) {
-                        $query->orWhere($column, $userId);
-                    }
-                })
-                ->exists();
-
-            if ($exists) {
-                return true;
-            }
-        }
-
-        return false;
     }
 }

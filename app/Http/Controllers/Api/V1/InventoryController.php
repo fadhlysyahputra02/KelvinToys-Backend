@@ -39,6 +39,7 @@ class InventoryController extends Controller
         $search = trim((string) ($validated['search'] ?? ''));
 
         $query = Product::query()
+            ->with('stockLocationRows')
             ->withSum('activeTemporaryHolds as temp_reserved_stock', 'held_pieces');
 
         if ($user->isSales() || $user->isWarehouse()) {
@@ -66,12 +67,16 @@ class InventoryController extends Controller
         $query->orderBy($sortBy, $sortDir)->orderBy('id', 'asc');
         $paginator = $query->paginate($perPage);
 
+        // Endpoint ini jalur admin/sales: akun multi-akses
+        // sales+warehouse tetap menerima tampilan sales (dengan
+        // harga); tampilan gudang tanpa harga hanya untuk akun
+        // gudang murni lewat endpoint warehouse.
         $items = collect($paginator->items())->map(
             fn (Product $product): array => $user->isAdministrator()
                 ? $product->toAdminInventoryArray()
-                : ($user->isWarehouse()
-                    ? $product->toWarehouseInventoryArray()
-                    : $product->toSalesInventoryArray())
+                : ($user->isSales()
+                    ? $product->toSalesInventoryArray()
+                    : $product->toWarehouseInventoryArray())
         )->all();
 
         return ApiResponse::success([
@@ -91,6 +96,7 @@ class InventoryController extends Controller
         $user = $request->user();
 
         $query = Product::query()
+            ->with('stockLocationRows')
             ->withSum('activeTemporaryHolds as temp_reserved_stock', 'held_pieces');
         if ($user->isSales() || $user->isWarehouse()) {
             $query->where('is_active', true);
@@ -101,9 +107,9 @@ class InventoryController extends Controller
         return ApiResponse::success([
             'product' => $user->isAdministrator()
                 ? $product->toAdminInventoryArray()
-                : ($user->isWarehouse()
-                    ? $product->toWarehouseInventoryArray()
-                    : $product->toSalesInventoryArray()),
+                : ($user->isSales()
+                    ? $product->toSalesInventoryArray()
+                    : $product->toWarehouseInventoryArray()),
         ]);
     }
 }

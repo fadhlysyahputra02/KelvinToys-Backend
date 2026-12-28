@@ -331,10 +331,14 @@ class AuthController extends Controller
      */
     private function alreadyLoggedIn(string $role): JsonResponse
     {
-        $label = $role === User::ROLE_WAREHOUSE ? 'gudang' : 'sales';
+        $label = match ($role) {
+            User::ROLE_WAREHOUSE => 'gudang',
+            User::ROLE_ADMIN_GUDANG => 'admin gudang',
+            default => 'sales',
+        };
 
         return ApiResponse::error(
-            $role === User::ROLE_WAREHOUSE ? 'ACCOUNT_ALREADY_LOGGED_IN' : 'SALES_ALREADY_LOGGED_IN',
+            $role === User::ROLE_SALES ? 'SALES_ALREADY_LOGGED_IN' : 'ACCOUNT_ALREADY_LOGGED_IN',
             "Akun {$label} ini sedang login di perangkat lain. Logout dulu dari perangkat tersebut, lalu coba lagi.",
             409,
         );

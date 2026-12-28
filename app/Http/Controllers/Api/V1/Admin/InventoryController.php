@@ -157,6 +157,7 @@ class InventoryController extends Controller
             'items.*.expected_pieces_per_box' => ['nullable', 'integer', 'min:1', 'max:1000000'],
             'items.*.unit_cost_piece' => ['required', 'numeric', 'min:0', 'max:999999999999.99', 'regex:/^\d+(\.\d{1,2})?$/'],
             'items.*.set_as_latest_cost' => ['nullable', 'boolean'],
+            'items.*.stock_location_id' => ['nullable', 'integer', 'min:1'],
         ]);
 
         /** @var User $actor */

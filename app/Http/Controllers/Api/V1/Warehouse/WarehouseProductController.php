@@ -7,6 +7,7 @@ use App\Models\Product;
 use App\Models\StockMovement;
 use App\Models\User;
 use App\Services\AppNotificationService;
+use App\Services\StockLocationService;
 use App\Services\StockOperationService;
 use App\Support\ApiResponse;
 use Illuminate\Http\JsonResponse;
@@ -28,6 +29,7 @@ class WarehouseProductController extends Controller
     public function __construct(
         private readonly StockOperationService $operationService,
         private readonly AppNotificationService $notifications,
+        private readonly StockLocationService $locations,
     ) {}
 
     public function index(Request $request): JsonResponse
@@ -62,9 +64,13 @@ class WarehouseProductController extends Controller
 
         $paginator = $query->orderBy('name')->orderBy('id')->paginate($perPage);
 
+        // Role gudang lama hanya menangani lokasi store.
+        $storeLocation = $this->locations->ensureStoreLocation((int) $request->user()->store_id);
+
         return ApiResponse::success([
+            'stock_location' => $storeLocation->toApiArray(),
             'items' => collect($paginator->items())
-                ->map(fn (Product $product): array => $product->toWarehouseInventoryArray())
+                ->map(fn (Product $product): array => $product->toWarehouseInventoryArray($storeLocation))
                 ->all(),
             'pagination' => [
                 'current_page' => $paginator->currentPage(),
@@ -75,15 +81,18 @@ class WarehouseProductController extends Controller
         ]);
     }
 
-    public function show(int $id): JsonResponse
+    public function show(Request $request, int $id): JsonResponse
     {
         $product = Product::query()
             ->where('is_active', true)
             ->withSum('activeTemporaryHolds as temp_reserved_stock', 'held_pieces')
             ->findOrFail($id);
 
+        $storeLocation = $this->locations->ensureStoreLocation((int) $request->user()->store_id);
+
         return ApiResponse::success([
-            'product' => $product->toWarehouseInventoryArray(),
+            'stock_location' => $storeLocation->toApiArray(),
+            'product' => $product->toWarehouseInventoryArray($storeLocation),
         ]);
     }
 
@@ -115,6 +124,9 @@ class WarehouseProductController extends Controller
             idempotencyKey: trim($validated['idempotency_key']),
             data: [
                 'product_id' => $id,
+                // Penyesuaian gudang lama berlaku untuk qty lokasi store;
+                // counted/expected adalah saldo lokasi store.
+                'stock_location_id' => (int) $this->locations->ensureStoreLocation((int) $actor->store_id)->id,
                 'stock_bucket' => $validated['stock_bucket'] ?? StockMovement::BUCKET_SELLABLE,
                 'counted_physical_qty' => (int) $validated['counted_physical_qty'],
                 'expected_version' => (int) $validated['expected_version'],
@@ -158,7 +170,9 @@ class WarehouseProductController extends Controller
 
         return ApiResponse::success([
             'operation' => $operation->toApiArray(includeMovements: true),
-            'product' => $product?->toWarehouseInventoryArray(),
+            'product' => $product?->toWarehouseInventoryArray(
+                $this->locations->ensureStoreLocation((int) $actor->store_id)
+            ),
             'idempotent_replay' => $isReplay,
         ], $isReplay ? 200 : 201);
     }

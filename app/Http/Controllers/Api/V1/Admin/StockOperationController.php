@@ -109,6 +109,7 @@ class StockOperationController extends Controller
         $validated = $request->validate([
             'idempotency_key' => ['required', 'string', 'min:8', 'max:128'],
             'product_id' => ['required', 'integer', 'min:1'],
+            'stock_location_id' => ['nullable', 'integer', 'min:1'],
             'stock_bucket' => ['required', 'string', Rule::in([StockMovement::BUCKET_SELLABLE, StockMovement::BUCKET_UNSELLABLE])],
             'counted_physical_qty' => ['required', 'integer', 'min:0', 'max:100000000'],
             'expected_version' => ['required', 'integer', 'min:1'],
@@ -137,6 +138,7 @@ class StockOperationController extends Controller
         $validated = $request->validate([
             'idempotency_key' => ['required', 'string', 'min:8', 'max:128'],
             'product_id' => ['required', 'integer', 'min:1'],
+            'stock_location_id' => ['nullable', 'integer', 'min:1'],
             'input_quantity' => ['required', 'integer', 'min:1', 'max:1000000'],
             'input_unit' => ['required', 'string', Rule::in([StockReceiptItem::UNIT_PCS, StockReceiptItem::UNIT_BOX])],
             'expected_pieces_per_box' => ['nullable', 'integer', 'min:1', 'max:1000000'],

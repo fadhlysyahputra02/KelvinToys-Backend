@@ -5,6 +5,7 @@ namespace App\Models;
 use App\Models\Concerns\BelongsToStore;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 
 class OrderItem extends Model
 {
@@ -51,6 +52,11 @@ class OrderItem extends Model
         return $this->belongsTo(Product::class)->withTrashed();
     }
 
+    public function stockAllocations(): HasMany
+    {
+        return $this->hasMany(OrderItemStockAllocation::class)->orderBy('id');
+    }
+
     /**
      * @return array<string, mixed>
      */
@@ -58,7 +64,7 @@ class OrderItem extends Model
     {
         return [
             'id' => $this->id,
-            'product_id' => (int) $this->product_id,
+            'product_id' => $this->product_id !== null ? (int) $this->product_id : null,
             'item_code_snapshot' => $this->item_code_snapshot,
             'product_name_snapshot' => $this->product_name_snapshot,
             'input_quantity' => (int) $this->input_quantity,
@@ -67,6 +73,37 @@ class OrderItem extends Model
             'total_pieces' => (int) $this->total_pieces,
             'unit_price_snapshot' => (string) $this->unit_price_snapshot,
             'line_total' => (string) $this->line_total,
+            // Alokasi lokasi ambil (store dulu lalu gudang luar).
+            // Kosong untuk draft yang belum hold/konfirmasi; struk
+            // konsumen tetap memakai baris agregat ini apa adanya.
+            'allocations' => $this->allocationsPayload(),
         ];
+    }
+
+    /**
+     * @return list<array<string, mixed>>
+     */
+    public function allocationsPayload(): array
+    {
+        $allocations = $this->relationLoaded('stockAllocations')
+            ? $this->stockAllocations
+            : $this->stockAllocations()
+                ->whereIn('status', [
+                    OrderItemStockAllocation::STATUS_HELD,
+                    OrderItemStockAllocation::STATUS_RESERVED,
+                    OrderItemStockAllocation::STATUS_CONSUMED,
+                ])
+                ->with('stockLocation')
+                ->get();
+
+        return $allocations
+            ->filter(fn (OrderItemStockAllocation $a): bool => in_array($a->status, [
+                OrderItemStockAllocation::STATUS_HELD,
+                OrderItemStockAllocation::STATUS_RESERVED,
+                OrderItemStockAllocation::STATUS_CONSUMED,
+            ], true))
+            ->map(fn (OrderItemStockAllocation $a): array => $a->toApiArray())
+            ->values()
+            ->all();
     }
 }

@@ -406,8 +406,12 @@ class ProductController extends Controller
         if (! empty($result['blocked'])) {
             return ApiResponse::error(
                 'PRODUCT_DELETE_BLOCKED',
-                'Barang sudah memiliki stok atau riwayat penggunaan. Gunakan Nonaktifkan agar riwayat tetap tersimpan.',
+                $result['message'] ?? 'Barang tidak bisa dihapus permanen saat ini.',
                 422,
+                [
+                    'reasons' => $result['reasons'] ?? [],
+                    'active_order_numbers' => $result['active_order_numbers'] ?? [],
+                ],
             );
         }
 
@@ -415,6 +419,7 @@ class ProductController extends Controller
             'deleted' => true,
             'id' => $result['product_id'],
             'item_code' => $result['item_code'],
+            'history_preserved_as_snapshot' => $result['history_preserved_as_snapshot'] ?? null,
         ]);
     }
 }

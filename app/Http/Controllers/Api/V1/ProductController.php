@@ -38,7 +38,7 @@ class ProductController extends Controller
         $sortDir = $validated['sort_dir'] ?? 'asc';
         $search = trim((string) ($validated['search'] ?? ''));
 
-        $query = Product::query();
+        $query = Product::query()->with('stockLocationRows');
 
         if ($user->isSales()) {
             $query->where('is_active', true);
@@ -82,7 +82,7 @@ class ProductController extends Controller
         /** @var User $user */
         $user = $request->user();
 
-        $query = Product::query();
+        $query = Product::query()->with('stockLocationRows');
         if ($user->isSales()) {
             $query->where('is_active', true);
         }

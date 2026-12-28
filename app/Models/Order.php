@@ -92,9 +92,19 @@ class Order extends Model
         return $this->hasOne(Sale::class);
     }
 
+    /**
+     * Checklist per lokasi ambil (store + tiap gudang luar yang
+     * kebagian alokasi).
+     */
+    public function warehouseChecklists(): HasMany
+    {
+        return $this->hasMany(WarehouseChecklist::class)->orderBy('id');
+    }
+
+    /** @deprecated Pakai warehouseChecklists(); dipertahankan untuk kompatibilitas. */
     public function warehouseChecklist(): HasOne
     {
-        return $this->hasOne(WarehouseChecklist::class);
+        return $this->hasOne(WarehouseChecklist::class)->orderBy('id');
     }
 
     /**
