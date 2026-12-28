@@ -20,6 +20,9 @@ class StockMovement extends Model
 {
     use BelongsToStore;
 
+    /** Tipe event gabungan pasangan transfer_out/transfer_in di API riwayat. */
+    public const TYPE_TRANSFER = 'transfer';
+
     public const TYPE_CHECKLIST_DEDUCTION = 'checklist_deduction';
 
     public const TYPE_TRANSFER_OUT = 'transfer_out';
@@ -52,6 +55,45 @@ class StockMovement extends Model
         'return_inspection_unsellable',
         'external_warehouse_adjustment',
         'external_warehouse_stock_removed',
+    ];
+
+    /**
+     * Label manusiawi Bahasa Indonesia per tipe pergerakan untuk API
+     * riwayat. Frontend menampilkan `label` apa adanya; nilai mentah
+     * snake_case hanya ada di `type`/`movement_type` sebagai kode.
+     *
+     * @var array<string, string>
+     */
+    public const TYPE_LABELS = [
+        self::TYPE_TRANSFER => 'Transfer stok',
+        self::TYPE_TRANSFER_OUT => 'Transfer stok',
+        self::TYPE_TRANSFER_IN => 'Transfer stok',
+        'initial_stock' => 'Stok awal',
+        'restock' => 'Penerimaan stok',
+        'sale' => 'Penjualan',
+        self::TYPE_CHECKLIST_DEDUCTION => 'Checklist pesanan',
+        self::TYPE_RESERVATION_RELEASED => 'Reservasi dilepas',
+        self::TYPE_CANCEL_RESTOCK => 'Stok kembali dari pesanan batal',
+        self::TYPE_REVISION_RESTOCK => 'Stok kembali dari revisi pesanan',
+        self::TYPE_RETURN_OFFSET => 'Retur layak jual (offset reservasi)',
+        'return_received' => 'Retur diterima',
+        'return_inspection_out' => 'Pemeriksaan retur selesai',
+        'return_inspection_sellable' => 'Retur layak jual',
+        'return_inspection_unsellable' => 'Retur tidak layak jual',
+        'external_warehouse_adjustment' => 'Penyesuaian stok gudang luar',
+        'external_warehouse_stock_removed' => 'Barang dihapus dari gudang luar',
+        'mark_unsellable' => 'Ditandai tidak layak jual',
+        'receive_unsellable' => 'Penerimaan stok tidak layak jual',
+        'restore_sellable' => 'Dikembalikan layak jual',
+        'write_off_unsellable' => 'Penghapusan stok tidak layak jual',
+        'stock_adjustment' => 'Koreksi stok',
+    ];
+
+    /** @var array<string, string> */
+    public const BUCKET_LABELS = [
+        self::BUCKET_SELLABLE => 'Layak jual',
+        self::BUCKET_UNSELLABLE => 'Tidak layak jual',
+        self::BUCKET_RETURN_PENDING_INSPECTION => 'Menunggu pemeriksaan retur',
     ];
 
     public const BUCKET_SELLABLE = 'sellable';
@@ -129,6 +171,28 @@ class StockMovement extends Model
         return $this->belongsTo(StockLocation::class, 'to_stock_location_id');
     }
 
+    public static function labelForType(?string $type): string
+    {
+        if ($type === null || $type === '') {
+            return 'Pergerakan stok';
+        }
+
+        // Tipe tak dikenal tetap manusiawi, tidak pernah snake_case mentah.
+        return self::TYPE_LABELS[$type]
+            ?? ucfirst(str_replace('_', ' ', $type));
+    }
+
+    public static function labelForBucket(?string $bucket): string
+    {
+        return self::BUCKET_LABELS[$bucket ?? self::BUCKET_SELLABLE]
+            ?? ucfirst(str_replace('_', ' ', (string) $bucket));
+    }
+
+    public function isTransfer(): bool
+    {
+        return in_array($this->movement_type, [self::TYPE_TRANSFER_OUT, self::TYPE_TRANSFER_IN], true);
+    }
+
     /**
      * @return array<string, mixed>|null
      */
@@ -145,45 +209,263 @@ class StockMovement extends Model
     }
 
     /**
+     * Bentuk ringkas lokasi untuk from_location/to_location/location:
+     * {id, type: store|external, name, label}.
+     *
+     * @return array{id: int, type: ?string, name: ?string, label: ?string}|null
+     */
+    private function compactLocation(?StockLocation $location, ?int $id): ?array
+    {
+        if ($id === null) {
+            return null;
+        }
+
+        return [
+            'id' => (int) $id,
+            'type' => $location?->type,
+            'name' => $location?->name,
+            'label' => $location?->label(),
+        ];
+    }
+
+    private function loadedLocation(string $relation): ?StockLocation
+    {
+        return $this->relationLoaded($relation) ? $this->{$relation} : null;
+    }
+
+    /**
+     * Payload satu event riwayat pergerakan untuk API.
+     *
+     * Pasangan transfer_out/transfer_in digabung menjadi SATU event
+     * type=transfer (baris transfer_out sebagai basis, $counterpart
+     * baris transfer_in-nya; bila hanya satu sisi yang ada, sisi lain
+     * saldo/lokasinya null sebatas data yang tercatat). Event lain
+     * satu baris = satu event.
+     *
+     * Field lama dipertahankan (movement_type, quantity_delta,
+     * balance_before/after, location_balance_before/after,
+     * stock_location/from_stock_location/to_stock_location,
+     * reference_type/id, actor, notes, created_at); field baru:
+     * event_id, movement_ids, type, label, quantity, direction,
+     * quantity_delta_for_location, from_location/to_location/location,
+     * from_balance_before/after, to_balance_before/after,
+     * total_before/after, stock_bucket_label, reference{...},
+     * transfer_id/order_id/checklist_id/dll, occurred_at.
+     *
+     * $filteredLocationId = lokasi filter aktif (atau gudang
+     * admin_gudang): direction/quantity_delta/stock_location_id/
+     * location_balance_* dibaca dari sisi lokasi itu. Tanpa filter,
+     * quantity_delta transfer = 0 karena total stok tidak berubah.
+     *
+     * @param  array<string, mixed>|null  $reference  referensi terperkaya
+     *                                                (nomor dokumen dll) dari StockMovementHistoryService
      * @return array<string, mixed>
      */
-    public function toApiArray(): array
-    {
+    public function toEventArray(
+        ?StockMovement $counterpart = null,
+        ?int $filteredLocationId = null,
+        ?array $reference = null,
+    ): array {
+        $isTransfer = $this->isTransfer();
+        $out = $isTransfer && $this->movement_type === self::TYPE_TRANSFER_IN ? $counterpart : $this;
+        $in = $isTransfer && $this->movement_type === self::TYPE_TRANSFER_IN ? $this : $counterpart;
+        if (! $isTransfer) {
+            $out = null;
+            $in = null;
+        }
+
+        $type = $isTransfer ? self::TYPE_TRANSFER : (string) $this->movement_type;
+        $delta = (int) $this->quantity_delta;
+        $quantity = $isTransfer
+            ? abs((int) ($out?->quantity_delta ?? $in?->quantity_delta ?? $delta))
+            : abs($delta);
+
+        $fromId = $this->from_stock_location_id !== null ? (int) $this->from_stock_location_id : null;
+        $toId = $this->to_stock_location_id !== null ? (int) $this->to_stock_location_id : null;
+        $locationId = $this->stock_location_id !== null ? (int) $this->stock_location_id : null;
+        $fromLocation = $this->loadedLocation('fromStockLocation');
+        $toLocation = $this->loadedLocation('toStockLocation');
+        $location = $this->loadedLocation('stockLocation');
+
+        if (! $isTransfer) {
+            // Lokasi dari/ke hanya bila relevan: asal = tujuan yang
+            // sama (reservasi dilepas, koreksi bucket) cukup `location`.
+            if ($fromId !== null && $fromId === $toId) {
+                $fromId = null;
+                $toId = null;
+                $fromLocation = null;
+                $toLocation = null;
+            }
+            if ($fromId === null && $toId === null && $locationId !== null) {
+                if ($delta < 0) {
+                    $fromId = $locationId;
+                    $fromLocation = $location;
+                } elseif ($delta > 0) {
+                    $toId = $locationId;
+                    $toLocation = $location;
+                }
+            }
+        }
+
+        // Sisi lokasi yang dibaca field lama (stock_location_id,
+        // location_balance_*, reserved_*): sisi filter bila cocok,
+        // selain itu baris basis (transfer: sisi asal).
+        $side = $this;
+        $direction = null;
+        $quantityDelta = $delta;
+        $quantityDeltaForLocation = $filteredLocationId !== null ? $delta : null;
+        if ($isTransfer) {
+            if ($filteredLocationId !== null && $filteredLocationId === $fromId) {
+                $side = $out ?? $this;
+                $direction = 'out';
+                $quantityDelta = -$quantity;
+            } elseif ($filteredLocationId !== null && $filteredLocationId === $toId) {
+                $side = $in ?? $this;
+                $direction = 'in';
+                $quantityDelta = $quantity;
+            } else {
+                $side = $out ?? $this;
+                $quantityDelta = 0;
+                $quantityDeltaForLocation = null;
+            }
+            if ($direction !== null) {
+                $quantityDeltaForLocation = $quantityDelta;
+            }
+        } else {
+            $direction = $delta > 0 ? 'in' : ($delta < 0 ? 'out' : 'none');
+        }
+
+        $fromBalanceBefore = $isTransfer
+            ? $out?->location_balance_before
+            : ($fromId !== null && $delta < 0 ? $this->location_balance_before : null);
+        $fromBalanceAfter = $isTransfer
+            ? $out?->location_balance_after
+            : ($fromId !== null && $delta < 0 ? $this->location_balance_after : null);
+        $toBalanceBefore = $isTransfer
+            ? $in?->location_balance_before
+            : ($toId !== null && $delta > 0 ? $this->location_balance_before : null);
+        $toBalanceAfter = $isTransfer
+            ? $in?->location_balance_after
+            : ($toId !== null && $delta > 0 ? $this->location_balance_after : null);
+
+        $referenceType = $this->reference_type !== null && $this->reference_type !== ''
+            ? (string) $this->reference_type
+            : null;
+        $referenceId = $this->reference_id !== null ? (int) $this->reference_id : null;
+        $reference ??= $referenceType !== null && $referenceId !== null && $referenceId > 0
+            ? [
+                'type' => $referenceType,
+                'id' => $referenceId,
+                'label' => self::labelForReferenceType($referenceType).' #'.$referenceId,
+                'number' => null,
+                'order_id' => $referenceType === 'order' ? $referenceId : null,
+                'order_number' => null,
+            ]
+            : null;
+
+        $product = $this->relationLoaded('product') ? $this->product : null;
+        $actor = $this->relationLoaded('actor') ? $this->actor : null;
+        $occurredAt = ($out ?? $this)->created_at?->toIso8601String();
+
         return [
-            'id' => $this->id,
+            'id' => (int) ($out ?? $this)->id,
+            'event_id' => $isTransfer && $referenceType === 'stock_transfer' && $referenceId
+                ? 'transfer:'.$referenceId
+                : 'movement:'.(int) ($out ?? $this)->id,
+            'movement_ids' => array_values(array_filter([
+                $out !== null ? (int) $out->id : null,
+                $in !== null ? (int) $in->id : null,
+                ! $isTransfer ? (int) $this->id : null,
+            ])),
+            'type' => $type,
+            'movement_type' => $type,
+            'legacy_movement_types' => $isTransfer
+                ? array_values(array_filter([
+                    $out !== null ? self::TYPE_TRANSFER_OUT : null,
+                    $in !== null ? self::TYPE_TRANSFER_IN : null,
+                ]))
+                : [$type],
+            'label' => self::labelForType($type),
+            'quantity' => $quantity,
+            'quantity_delta' => $quantityDelta,
+            'quantity_delta_for_location' => $quantityDeltaForLocation,
+            'direction' => $direction,
             'product_id' => $this->product_id !== null ? (int) $this->product_id : null,
-            'stock_location_id' => $this->stock_location_id !== null ? (int) $this->stock_location_id : null,
-            'stock_location' => $this->locationArray('stockLocation', $this->stock_location_id !== null ? (int) $this->stock_location_id : null),
+            'product' => [
+                'id' => $this->product_id !== null ? (int) $this->product_id : null,
+                'item_code' => $product?->item_code ?? $this->item_code_snapshot,
+                'name' => $product?->name ?? $this->product_name_snapshot,
+            ],
+            'item_code_snapshot' => $this->item_code_snapshot,
+            'product_name_snapshot' => $this->product_name_snapshot,
+            'stock_bucket' => $this->stock_bucket ?? self::BUCKET_SELLABLE,
+            'stock_bucket_label' => self::labelForBucket($this->stock_bucket),
+            'location' => $this->compactLocation($side->loadedLocation('stockLocation') ?? $location, $side->stock_location_id !== null ? (int) $side->stock_location_id : $locationId),
+            'from_location' => $this->compactLocation($fromLocation, $fromId),
+            'to_location' => $this->compactLocation($toLocation, $toId),
+            'stock_location_id' => $side->stock_location_id !== null ? (int) $side->stock_location_id : null,
+            'stock_location' => $side->locationArray('stockLocation', $side->stock_location_id !== null ? (int) $side->stock_location_id : null),
             'from_stock_location_id' => $this->from_stock_location_id !== null ? (int) $this->from_stock_location_id : null,
             'from_stock_location' => $this->locationArray('fromStockLocation', $this->from_stock_location_id !== null ? (int) $this->from_stock_location_id : null),
             'to_stock_location_id' => $this->to_stock_location_id !== null ? (int) $this->to_stock_location_id : null,
             'to_stock_location' => $this->locationArray('toStockLocation', $this->to_stock_location_id !== null ? (int) $this->to_stock_location_id : null),
-            'location_balance_before' => $this->location_balance_before !== null ? (int) $this->location_balance_before : null,
-            'location_balance_after' => $this->location_balance_after !== null ? (int) $this->location_balance_after : null,
-            'reserved_before' => $this->reserved_before !== null ? (int) $this->reserved_before : null,
-            'reserved_after' => $this->reserved_after !== null ? (int) $this->reserved_after : null,
-            'item_code_snapshot' => $this->item_code_snapshot,
-            'product_name_snapshot' => $this->product_name_snapshot,
-            'stock_bucket' => $this->stock_bucket ?? self::BUCKET_SELLABLE,
-            'product' => $this->relationLoaded('product') && $this->product ? [
-                'id' => $this->product->id,
-                'item_code' => $this->product->item_code,
-                'name' => $this->product->name,
-            ] : null,
-            'movement_type' => $this->movement_type,
-            'quantity_delta' => (int) $this->quantity_delta,
+            'location_balance_before' => $side->location_balance_before !== null ? (int) $side->location_balance_before : null,
+            'location_balance_after' => $side->location_balance_after !== null ? (int) $side->location_balance_after : null,
+            'from_balance_before' => $fromBalanceBefore !== null ? (int) $fromBalanceBefore : null,
+            'from_balance_after' => $fromBalanceAfter !== null ? (int) $fromBalanceAfter : null,
+            'to_balance_before' => $toBalanceBefore !== null ? (int) $toBalanceBefore : null,
+            'to_balance_after' => $toBalanceAfter !== null ? (int) $toBalanceAfter : null,
+            'reserved_before' => $side->reserved_before !== null ? (int) $side->reserved_before : null,
+            'reserved_after' => $side->reserved_after !== null ? (int) $side->reserved_after : null,
             'balance_before' => (int) $this->balance_before,
             'balance_after' => (int) $this->balance_after,
-            'reference_type' => $this->reference_type,
+            'total_before' => (int) $this->balance_before,
+            'total_after' => (int) $this->balance_after,
+            'reference' => $reference,
+            'reference_type' => $referenceType,
             'reference_id' => (int) $this->reference_id,
+            'transfer_id' => $referenceType === 'stock_transfer' ? $referenceId : null,
+            'order_id' => $reference['order_id'] ?? ($referenceType === 'order' ? $referenceId : null),
+            'checklist_id' => $referenceType === 'warehouse_checklist' ? $referenceId : null,
+            'sales_return_id' => $referenceType === 'sales_return' ? $referenceId : null,
+            'sales_return_inspection_id' => $referenceType === 'sales_return_inspection' ? $referenceId : null,
+            'stock_receipt_id' => $referenceType === 'stock_receipt' ? $referenceId : null,
+            'stock_operation_id' => $referenceType === 'stock_operation' ? $referenceId : null,
             'pair_group_id' => $this->pair_group_id,
-            'actor' => $this->relationLoaded('actor') && $this->actor ? [
-                'id' => $this->actor->id,
-                'name' => $this->actor->name,
-                'username' => $this->actor->username,
-            ] : ['id' => $this->actor_id],
-            'notes' => $this->notes,
-            'created_at' => $this->created_at?->toIso8601String(),
+            'actor' => [
+                'id' => $actor !== null ? (int) $actor->id : ($this->actor_id !== null ? (int) $this->actor_id : null),
+                'name' => $actor?->name,
+                'username' => $actor?->username,
+            ],
+            'notes' => ($out ?? $this)->notes,
+            'occurred_at' => $occurredAt,
+            'created_at' => $occurredAt,
         ];
+    }
+
+    public static function labelForReferenceType(string $referenceType): string
+    {
+        return match ($referenceType) {
+            'stock_transfer' => 'Transfer stok',
+            'order' => 'Pesanan',
+            'warehouse_checklist' => 'Checklist pesanan',
+            'sales_return' => 'Retur penjualan',
+            'sales_return_inspection' => 'Pemeriksaan retur',
+            'stock_receipt' => 'Penerimaan stok',
+            'stock_operation' => 'Operasi stok',
+            'stock_location' => 'Lokasi stok',
+            default => ucfirst(str_replace('_', ' ', $referenceType)),
+        };
+    }
+
+    /**
+     * Kompatibilitas pemanggil lama (detail operasi stok): satu baris
+     * movement sebagai satu event.
+     *
+     * @return array<string, mixed>
+     */
+    public function toApiArray(): array
+    {
+        return $this->toEventArray();
     }
 }

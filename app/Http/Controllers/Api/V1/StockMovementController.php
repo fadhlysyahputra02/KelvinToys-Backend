@@ -5,7 +5,9 @@ namespace App\Http\Controllers\Api\V1;
 use App\Http\Controllers\Controller;
 use App\Models\StockMovement;
 use App\Models\User;
+use App\Services\StockMovementHistoryService;
 use App\Support\ApiResponse;
+use Illuminate\Database\Query\Builder as QueryBuilder;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Validation\Rule;
@@ -21,6 +23,16 @@ use Illuminate\Validation\Rule;
  * lokasi/item/tipe/tanggal. Admin_gudang hanya riwayat gudang
  * luarnya (filter lokasi lain diabaikan/dipaksa ke gudangnya);
  * belum terikat ditolak 403.
+ *
+ * Respons berupa daftar EVENT: pasangan transfer_out/transfer_in
+ * digabung satu event type=transfer berlabel "Transfer stok"
+ * (quantity, from_location, to_location, saldo kedua lokasi, total
+ * tetap, aktor, occurred_at, referensi transfer). Filter lokasi
+ * asal maupun tujuan menampilkan event gabungan yang sama satu
+ * kali; tanpa filter juga satu kali. Filter movement_type
+ * transfer/transfer_out/transfer_in ketiganya memilih event
+ * transfer gabungan itu. Tipe lain satu baris = satu event dengan
+ * label Bahasa Indonesia (lihat StockMovement::TYPE_LABELS).
  */
 class StockMovementController extends Controller
 {
@@ -65,6 +77,32 @@ class StockMovementController extends Controller
             ->with(['product', 'actor', 'stockLocation', 'fromStockLocation', 'toStockLocation'])
             ->orderByDesc('id');
 
+        // Satu transfer = satu event: baris transfer_in yang punya
+        // pasangan transfer_out tidak dihitung/ditampilkan sendiri
+        // (saldo sisi tujuannya dilengkapi presenter dari pasangan
+        // itu). Transfer_in yatim (data lama tanpa pasangan) tetap
+        // tampil sebagai event transfer satu sisi.
+        $query->whereNot(function ($q): void {
+            $q->where('stock_movements.movement_type', StockMovement::TYPE_TRANSFER_IN)
+                ->whereExists(function (QueryBuilder $sub): void {
+                    $sub->selectRaw('1')
+                        ->from('stock_movements as transfer_pair')
+                        ->where('transfer_pair.movement_type', StockMovement::TYPE_TRANSFER_OUT)
+                        ->whereColumn('transfer_pair.store_id', 'stock_movements.store_id')
+                        ->where(function (QueryBuilder $match): void {
+                            $match->where(function (QueryBuilder $byPair): void {
+                                $byPair->whereNotNull('stock_movements.pair_group_id')
+                                    ->whereColumn('transfer_pair.pair_group_id', 'stock_movements.pair_group_id');
+                            })->orWhere(function (QueryBuilder $byReference): void {
+                                $byReference->where('stock_movements.reference_type', 'stock_transfer')
+                                    ->whereColumn('transfer_pair.reference_type', 'stock_movements.reference_type')
+                                    ->whereColumn('transfer_pair.reference_id', 'stock_movements.reference_id')
+                                    ->whereColumn('transfer_pair.product_id', 'stock_movements.product_id');
+                            });
+                        });
+                });
+        });
+
         if ($locationId !== null) {
             // Baris menyentuh lokasi ini sebagai lokasi utama, asal,
             // atau tujuan (transfer muncul di kedua sisi).
@@ -78,7 +116,18 @@ class StockMovementController extends Controller
             $query->where('product_id', (int) $validated['product_id']);
         }
         if (! empty($validated['movement_type'])) {
-            $query->where('movement_type', $validated['movement_type']);
+            if (in_array($validated['movement_type'], [
+                StockMovement::TYPE_TRANSFER,
+                StockMovement::TYPE_TRANSFER_OUT,
+                StockMovement::TYPE_TRANSFER_IN,
+            ], true)) {
+                $query->whereIn('movement_type', [
+                    StockMovement::TYPE_TRANSFER_OUT,
+                    StockMovement::TYPE_TRANSFER_IN,
+                ]);
+            } else {
+                $query->where('movement_type', $validated['movement_type']);
+            }
         }
         if (! empty($validated['stock_bucket'])) {
             $query->where('stock_bucket', $validated['stock_bucket']);
@@ -99,9 +148,8 @@ class StockMovementController extends Controller
         $paginator = $query->paginate($perPage);
 
         return ApiResponse::success([
-            'items' => collect($paginator->items())
-                ->map(fn (StockMovement $movement): array => $movement->toApiArray())
-                ->all(),
+            'items' => app(StockMovementHistoryService::class)
+                ->present(collect($paginator->items()), $locationId),
             'pagination' => [
                 'current_page' => $paginator->currentPage(),
                 'per_page' => $paginator->perPage(),
