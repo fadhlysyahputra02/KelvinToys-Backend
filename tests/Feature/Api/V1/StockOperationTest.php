@@ -341,7 +341,7 @@ class StockOperationTest extends TestCase
         $this->assertSame(0, AuditLog::query()->where('target_type', 'stock_operation')->count());
     }
 
-    public function test_sales_rejected_and_does_not_see_unsellable_stock_and_hard_delete_blocked_after_4b_history(): void
+    public function test_sales_rejected_and_does_not_see_unsellable_stock_and_hard_delete_allowed_after_4b_history(): void
     {
         [, $adminToken] = $this->createAdminToken();
         [, $salesToken] = $this->createSalesToken();
@@ -391,12 +391,6 @@ class StockOperationTest extends TestCase
         $this->assertSame(0, $product->sellable_stock);
         $this->assertSame(0, $product->unsellable_stock);
 
-        // Hard delete MUST be blocked even though both balances are 0
-        $this->withToken($adminToken)
-            ->deleteJson("/api/v1/admin/products/{$product->id}", ['version' => $product->version])
-            ->assertStatus(422)
-            ->assertJsonPath('error.code', 'PRODUCT_DELETE_BLOCKED');
-
         // Operations list & movements filterable by stock_bucket
         $this->withToken($adminToken)
             ->getJson("/api/v1/admin/inventory/operations?product_id={$product->id}&stock_bucket=unsellable")
@@ -405,6 +399,31 @@ class StockOperationTest extends TestCase
 
         $this->withToken($adminToken)
             ->getJson("/api/v1/admin/inventory/movements?product_id={$product->id}&stock_bucket=unsellable")
+            ->assertOk()
+            ->assertJsonPath('data.pagination.total', 2);
+
+        // Syarat baru gudang luar (28 Des): barang benar-benar terhapus
+        // permanen meski punya riwayat operasi/mutasi, dan riwayatnya
+        // tetap tampil sebagai snapshot. Penolakan 422 hanya untuk
+        // pesanan aktif draft/confirmed atau retur menunggu inspeksi
+        // (dicakup ExternalWarehouseTest/ProductDeleteTest).
+        $this->withToken($adminToken)
+            ->deleteJson("/api/v1/admin/products/{$product->id}", ['version' => $product->version])
+            ->assertOk()
+            ->assertJsonPath('data.deleted', true);
+
+        $this->assertNull(Product::withTrashed()->find($product->id));
+        $this->assertSame(2, StockOperation::query()->where('item_code_snapshot', 'KT-4B-DEL')->whereNull('product_id')->count());
+        $this->assertSame(2, StockMovement::query()->where('item_code_snapshot', 'KT-4B-DEL')->whereNull('product_id')->count());
+
+        // Riwayat tetap tampil di daftar operasi & mutasi setelah hapus.
+        $this->withToken($adminToken)
+            ->getJson('/api/v1/admin/inventory/operations?stock_bucket=unsellable')
+            ->assertOk()
+            ->assertJsonPath('data.pagination.total', 2);
+
+        $this->withToken($adminToken)
+            ->getJson('/api/v1/admin/inventory/movements?stock_bucket=unsellable')
             ->assertOk()
             ->assertJsonPath('data.pagination.total', 2);
     }

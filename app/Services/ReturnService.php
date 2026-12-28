@@ -709,17 +709,22 @@ class ReturnService
                     if ($sellable > 0) {
                         $sellableBefore = (int) $product->sellable_stock;
                         $sellableAfter = $sellableBefore + $sellable;
-                        $product->sellable_stock = $sellableAfter;
 
                         // Stok sellable kembali ke lokasi asal alokasi
                         // penjualan (store/gudang luar), bukan asal
-                        // masuk lokasi store.
+                        // masuk lokasi store. Restock lokasi WAJIB sebelum
+                        // agregat sellable_stock dinaikkan: rekonsiliasi
+                        // ensureProductRows menyerap selisih agregat vs
+                        // rincian lokasi ke lokasi store, jadi urutan
+                        // terbalik menghitung qty retur dua kali.
                         $saleItem = SaleItem::query()->find($returnItem->sale_item_id);
                         $this->stockLocations->restockReturnedToOrigin(
                             $product,
                             $saleItem?->order_item_id !== null ? (int) $saleItem->order_item_id : null,
                             $sellable,
                         );
+
+                        $product->sellable_stock = $sellableAfter;
 
                         StockMovement::query()->create([
                             'product_id' => $product->id,

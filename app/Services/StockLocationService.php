@@ -442,7 +442,11 @@ class StockLocationService
      * Retur terinspeksi sellable kembali ke lokasi asal alokasi consumed
      * baris pesanan penjualan itu, urut alokasi (store dulu). Sisa yang
      * tidak punya alokasi asal (data sangat lama) masuk lokasi store.
-     * Pemanggil tetap menaikkan products.sellable_stock agregat.
+     * Pemanggil tetap menaikkan products.sellable_stock agregat, dan
+     * WAJIB melakukannya SETELAH method ini: ensureProductRows
+     * menyerap selisih agregat vs rincian lokasi ke lokasi store,
+     * sehingga agregat yang sudah terlanjur naik akan terhitung dua
+     * kali (sekali oleh rekonsiliasi, sekali oleh restock alokasi).
      *
      * @return list<array{stock_location_id: int, quantity_pieces: int}>
      */
