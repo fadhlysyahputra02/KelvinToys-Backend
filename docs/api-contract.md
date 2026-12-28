@@ -493,8 +493,16 @@ Daftar paginated dan detail dokumen penerimaan (`stock_receipts` bersifat *immut
 - **Filter `receipts`:** `type` (`initial_stock` | `restock`), `product_id`, `date_from`, `date_to`, `per_page`.
 
 ### `GET /api/v1/admin/inventory/movements`
-Ledger pergerakan stok *append-only* (paginated).
-- **Filter:** `product_id`, `movement_type`, `date_from`, `date_to`, `per_page`.
+Riwayat pergerakan stok sebagai daftar **event** (paginated;
+`pagination.total` menghitung event). Pasangan ledger
+`transfer_out`/`transfer_in` satu transfer digabung menjadi satu
+event `type`/`movement_type` = `transfer` berlabel `Transfer stok`
+— tidak lagi dua baris +qty/-qty. Detail kontrak event ada di
+bagian **Riwayat pergerakan stok** di bawah.
+- **Filter:** `product_id`, `stock_location_id`, `movement_type`
+  (`transfer`/`transfer_out`/`transfer_in` ketiganya memilih event
+  transfer gabungan), `stock_bucket`, `reference_type`,
+  `reference_id`, `date_from`, `date_to`, `per_page`.
 
 ### `PATCH /api/v1/admin/products/{id}/cost`
 Mengubah `latest_cost_piece` secara manual tanpa mengubah `sellable_stock` atau harga jual (`version` wajib untuk *optimistic concurrency*).
@@ -731,16 +739,46 @@ akses karyawan hanya `sales` dan/atau `admin_gudang`.
 - **Riwayat pergerakan stok:** admin utama
   `GET /api/v1/admin/inventory/movements`, admin_gudang
   `GET /api/v1/admin-gudang/stock-movements` (dipaksa hanya gudang
-  terikatnya, termasuk movement yang menyentuh gudang itu sebagai
+  terikatnya, termasuk event yang menyentuh gudang itu sebagai
   asal/tujuan). Filter: `product_id`, `stock_location_id`,
   `movement_type`, `stock_bucket`, `reference_type`, `reference_id`,
-  `date_from`, `date_to`, `per_page`. Tiap baris: `movement_type`
-  (`checklist_deduction`, `transfer_out`, `transfer_in`,
-  `reservation_released`, `cancel_restock`, `revision_restock`,
-  `return_offset`, plus tipe lama), `quantity_delta`,
-  `stock_location_id`, `from_stock_location_id`,
-  `to_stock_location_id`, `location_balance_before/after`,
-  `reserved_before/after`, `balance_before/after` (agregat),
-  `reference_type/id`, `actor{id,name,username}`, `notes`,
-  `created_at`.
+  `date_from`, `date_to`, `per_page`. Respons daftar **event**:
+  pasangan ledger `transfer_out`/`transfer_in` digabung satu event
+  (filter lokasi asal maupun tujuan menampilkan event yang sama
+  satu kali; tanpa filter juga satu kali; filter `movement_type`
+  `transfer`/`transfer_out`/`transfer_in` ketiganya memilih event
+  gabungan itu). Tiap event: `id`, `event_id`
+  (`transfer:{transfer_id}` / `movement:{id}`), `movement_ids`,
+  `type` + `movement_type` (kode; transfer = `transfer`),
+  `legacy_movement_types`, `label` Bahasa Indonesia manusiawi
+  (mis. `Transfer stok`, `Penjualan`, `Retur diterima`,
+  `Retur layak jual`, `Retur tidak layak jual`,
+  `Pemeriksaan retur selesai`, `Penerimaan stok`, `Koreksi stok`,
+  `Checklist pesanan` — tidak pernah snake_case mentah),
+  `quantity` (positif), `quantity_delta` (bertanda; transfer tanpa
+  filter lokasi = 0 karena total tetap, dengan filter lokasi =
+  -qty di asal / +qty di tujuan), `quantity_delta_for_location`,
+  `direction` (`in`/`out`/`none`; transfer tanpa filter = `null`),
+  `product{id,item_code,name}` (snapshot bila barang terhapus) +
+  `item_code_snapshot`/`product_name_snapshot`,
+  `stock_bucket` + `stock_bucket_label`,
+  `location`/`from_location`/`to_location`
+  (`{id,type: store|external,name,label}` atau `null` bila tidak
+  relevan), field lama `stock_location_id`/`stock_location`,
+  `from_stock_location_id`/`from_stock_location`,
+  `to_stock_location_id`/`to_stock_location`,
+  `location_balance_before/after` (sisi lokasi filter, atau sisi
+  asal transfer), `from_balance_before/after`,
+  `to_balance_before/after`, `reserved_before/after`,
+  `balance_before/after` + `total_before/after` (agregat bucket),
+  `reference{type,id,label,number,order_id,order_number}` +
+  `reference_type/id` dan id spesifik (`transfer_id`, `order_id`,
+  `checklist_id`, `sales_return_id`, `sales_return_inspection_id`,
+  `stock_receipt_id`, `stock_operation_id`; `null` bila bukan),
+  `pair_group_id`, `actor{id,name,username}`, `notes`,
+  `occurred_at` + `created_at` (ISO 8601). Contoh transfer 9 pcs
+  Store (69) -> Gudang Luar 1 (0): satu event `quantity: 9`,
+  `from_location {type: store, name: Store}`,
+  `to_location {type: external, name: Gudang Luar 1}`,
+  `from_balance 69->60`, `to_balance 0->9`, `total 69->69`.
 - **Nilai Uang:** Selalu disimpan dan dihitung menggunakan **presisi fixed-point / `DECIMAL`** (mis. `DECIMAL(15, 2)` di MySQL atau `brick/math` / integer sen/rupiah konsisten), **bukan floating-point biner (`FLOAT` / `DOUBLE`)** untuk mencegah galat pembulatan.

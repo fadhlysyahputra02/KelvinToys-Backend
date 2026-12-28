@@ -160,8 +160,10 @@ DELETE /admin-gudang/products/{productId}
   `quantity_before/after`, `store_quantity_before/after`,
   `transfer_id`; DELETE menyertakan
   `returned_to_store_quantity_pieces` + `store_quantity_before/after`
-  + `transfer_id`. Riwayatnya muncul sebagai
-  `transfer_out`/`transfer_in` ber-referensi `stock_transfer`.
+  + `transfer_id`. Riwayatnya muncul sebagai **satu event**
+  `type: transfer` berlabel `Transfer stok` (pasangan ledger
+  `transfer_out`/`transfer_in` digabung; lihat kontrak event
+  riwayat di `docs/api-contract.md`).
 - Qty tidak boleh di bawah reservasi + hold aktif di lokasi itu
   (422 `STOCK_LOCATION_QTY_BELOW_BOOKED`). Field harga/nama/kode
   ditolak 422 (prohibited).
@@ -312,4 +314,12 @@ barang meski masih ada stok dan riwayat transaksi:
   `reason`, `idempotency_key?`).
 - Riwayat: `GET /admin/inventory/movements` (admin, filter
   lokasi/item/tipe/referensi/tanggal) dan
-  `GET /admin-gudang/stock-movements` (hanya gudang terikat).
+  `GET /admin-gudang/stock-movements` (hanya gudang terikat),
+  berupa daftar event: transfer tampil satu event
+  `type: transfer`/`label: Transfer stok` dengan `quantity`,
+  `from_location`/`to_location` (`{id,type,name,label}`),
+  `from_balance_before/after`, `to_balance_before/after`,
+  `total_before/after`, `actor{id,name,username}`,
+  `occurred_at`, `transfer_id`/`reference{...}`; semua tipe
+  ber-`label` Bahasa Indonesia. Kontrak persis di
+  `docs/api-contract.md` bagian Riwayat pergerakan stok.
