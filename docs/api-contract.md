@@ -690,6 +690,27 @@ akses karyawan hanya `sales` dan/atau `admin_gudang`.
   total_items, checked_items, completed_by, completed_at,
   stock_deducted, stock_deducted_at, stock_deducted_by}, actor_id,
   server_time}` tanpa `can_mutate` (bergantung penerima).
+- **Stok gudang luar admin_gudang = pindahan dari store, bukan stok
+  baru:** `POST /api/v1/admin-gudang/products` (tambah item qty N)
+  dan `PATCH /api/v1/admin-gudang/products/{id}` edit qty naik
+  mengambil selisihnya dari stok **tersedia** store (fisik −
+  reservasi − hold; contoh store 300 + tambah 5 → store 295, gudang
+  luar +5, total agregat tetap 300). Selisih melebihi tersedia
+  ditolak `422 INSUFFICIENT_AVAILABLE_STOCK` dengan detail
+  `physical_pieces`/`reserved_pieces`/`held_pieces`/
+  `available_pieces`/`requested_pieces`. Edit qty turun
+  mengembalikan selisih ke store; `DELETE` baris stok gudang luar
+  mengembalikan seluruh qty ke store. Semua atomik dan tercatat
+  sebagai transfer (`stock_transfers` + pasangan movement
+  `transfer_out`/`transfer_in` ber-referensi `stock_transfer`);
+  response menyertakan `quantity_before/after` (gudang luar),
+  `store_quantity_before/after`, dan `transfer_id` (`null` bila qty
+  tidak berubah). Qty gudang luar tetap tidak boleh di bawah
+  reservasi + hold lokasi itu (`422
+  STOCK_LOCATION_QTY_BELOW_BOOKED`). Stok baru hanya masuk lewat
+  penerimaan admin utama (`initial-stock`/`restock`, boleh diarahkan
+  ke gudang luar sebagai stok supplier baru berbiaya) atau koreksi
+  opname admin utama — bukan lewat admin_gudang.
 - **Transfer store → gudang luar (admin utama):**
   `GET /api/v1/admin/inventory/transfers`,
   `POST /api/v1/admin/inventory/transfers` dengan `product_id`,

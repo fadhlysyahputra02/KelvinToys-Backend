@@ -571,10 +571,11 @@ class ExternalWarehouseTest extends TestCase
         $otherExternal = $this->makeExternal('Gudang Lain');
         [, $token] = $this->makeAdminGudang($external, 'ag_belakang2');
 
-        $product = $this->makeProduct('OCT-600', 5);
-        $this->setLocationStock($product, [$storeLocation->id => 5]);
+        $product = $this->makeProduct('OCT-600', 12);
+        $this->setLocationStock($product, [$storeLocation->id => 12]);
 
-        // Tambah barang ke gudangnya: agregat ikut naik, tanpa harga.
+        // Tambah barang ke gudangnya: pindahan dari store (store
+        // 12 -> 5, gudang luar 7, total agregat tetap 12), tanpa harga.
         $created = $this->as($token)
             ->postJson('/api/v1/admin-gudang/products', [
                 'product_id' => $product->id,
@@ -585,8 +586,10 @@ class ExternalWarehouseTest extends TestCase
             ->assertJsonMissingPath('data.product.selling_price_piece')
             ->assertJsonMissingPath('data.product.latest_cost_piece');
         $this->assertSame(12, (int) $product->fresh()->sellable_stock);
+        $this->assertSame(5, (int) $this->locationRow($product, $storeLocation)->quantity_pieces);
+        $this->assertSame(7, (int) $this->locationRow($product, $external)->quantity_pieces);
 
-        // Edit qty + tolak field harga.
+        // Edit qty naik mengambil selisih dari store + tolak harga.
         $this->as($token)
             ->patchJson("/api/v1/admin-gudang/products/{$product->id}", [
                 'quantity_pieces' => 9,
@@ -597,7 +600,8 @@ class ExternalWarehouseTest extends TestCase
             ->patchJson("/api/v1/admin-gudang/products/{$product->id}", ['quantity_pieces' => 9])
             ->assertOk()
             ->assertJsonPath('data.product.quantity_pieces', 9);
-        $this->assertSame(14, (int) $product->fresh()->sellable_stock);
+        $this->assertSame(12, (int) $product->fresh()->sellable_stock);
+        $this->assertSame(3, (int) $this->locationRow($product, $storeLocation)->quantity_pieces);
 
         // Tidak bisa endpoint admin/sales/order.
         $this->as($token)->getJson('/api/v1/products')->assertForbidden();
@@ -609,7 +613,7 @@ class ExternalWarehouseTest extends TestCase
 
         // Qty tidak boleh di bawah reservasi lokasi itu.
         [$orderId, $confirm] = $this->confirmOrder($product, 8);
-        $confirm->assertOk(); // store 5 + luar 3
+        $confirm->assertOk(); // store 3 + luar 5
         $this->as($token)
             ->patchJson("/api/v1/admin-gudang/products/{$product->id}", ['quantity_pieces' => 2])
             ->assertStatus(422)
@@ -618,7 +622,8 @@ class ExternalWarehouseTest extends TestCase
             ->deleteJson("/api/v1/admin-gudang/products/{$product->id}")
             ->assertStatus(422);
 
-        // Batalkan pesanan, lalu hapus dari gudang: agregat berkurang.
+        // Batalkan pesanan, lalu hapus dari gudang: seluruh qty
+        // kembali ke store, total agregat tetap.
         $this->as($this->adminToken)
             ->postJson("/api/v1/admin/orders/{$orderId}/cancel", [
                 'idempotency_key' => $this->key('cancel-ag'),
@@ -629,8 +634,10 @@ class ExternalWarehouseTest extends TestCase
         $this->as($token)
             ->deleteJson("/api/v1/admin-gudang/products/{$product->id}")
             ->assertOk()
-            ->assertJsonPath('data.removed_quantity_pieces', 9);
-        $this->assertSame(5, (int) $product->fresh()->sellable_stock);
+            ->assertJsonPath('data.removed_quantity_pieces', 9)
+            ->assertJsonPath('data.returned_to_store_quantity_pieces', 9);
+        $this->assertSame(12, (int) $product->fresh()->sellable_stock);
+        $this->assertSame(12, (int) $this->locationRow($product, $storeLocation)->quantity_pieces);
         $this->assertNull($this->locationRow($product, $external));
 
         // Admin gudang gudang lain tidak melihat checklist gudang ini.

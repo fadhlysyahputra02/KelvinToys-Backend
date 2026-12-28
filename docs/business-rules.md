@@ -27,6 +27,7 @@ Dokumen ini menjadi acuan resmi untuk tahap implementasi berikutnya. **Tahap 1 b
   - **Boleh** melihat informasi booking stok berupa **nama sales** dan **jumlah**, tanpa memperoleh detail pesanan sales lain.
 - **`admin_gudang`**:
   - Mengelola qty stok gudang luar yang ditugaskan kepadanya (tambah/edit/hapus qty, tanpa harga) dan mengerjakan **checklist pengambilan barang** alokasi gudang itu untuk pesanan `confirmed`/`finalized`. Admin utama mengerjakan checklist semua lokasi termasuk store. Draft/`cancelled` tidak masuk checklist. Revisi pesanan yang mengubah qty/satuan mereset centang item terkait dan membuka kembali checklist yang sudah selesai.
+  - Stok gudang luar adalah **pindahan dari store, bukan stok baru**: tambah/edit qty naik oleh admin_gudang mengambil selisih dari stok tersedia store (ditolak bila melebihi fisik − reservasi − hold store), edit turun/hapus baris mengembalikan qty ke store, total agregat tidak berubah, dan pindahannya tercatat sebagai transfer. Stok baru hanya dari penerimaan supplier/koreksi opname admin utama.
   - Stok fisik tiap lokasi hanya berkurang setelah checklist lokasi itu lengkap terkonfirmasi (tepat sekali); sebelum lengkap reservasi mencegah oversell dan finalisasi tidak mengurangi stok.
   - Akun hasil migrasi yang belum terikat gudang luar tidak bisa checklist/stok sampai admin utama menugaskan.
 

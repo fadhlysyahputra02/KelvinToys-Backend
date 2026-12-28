@@ -134,7 +134,21 @@ DELETE /admin-gudang/products/{productId}
 - POST menambahkan barang katalog yang belum ada di gudang itu
   (422 `PRODUCT_ALREADY_IN_STOCK_LOCATION` bila sudah ada; pakai
   PATCH). PATCH mengeset qty absolut. DELETE membuang baris stok
-  lokasi itu. Total agregat produk ikut bergeser sebesar selisihnya.
+  lokasi itu.
+- **Semantiknya pindahan dari store, bukan stok baru:** POST qty N
+  dan PATCH naik mengambil selisih dari stok tersedia store (fisik
+  − reservasi − hold; store 300 + tambah 5 → store 295, gudang luar
+  +5, total tetap 300). Selisih melebihi tersedia store ditolak
+  422 `INSUFFICIENT_AVAILABLE_STOCK` (detail
+  `available_pieces`/`requested_pieces`/dll.) — tampilkan pesan
+  bahwa stok store tidak cukup, jangan tawarkan tambah stok baru.
+  PATCH turun mengembalikan selisih ke store; DELETE mengembalikan
+  seluruh qty ke store. Response POST/PATCH menyertakan
+  `quantity_before/after`, `store_quantity_before/after`,
+  `transfer_id`; DELETE menyertakan
+  `returned_to_store_quantity_pieces` + `store_quantity_before/after`
+  + `transfer_id`. Riwayatnya muncul sebagai
+  `transfer_out`/`transfer_in` ber-referensi `stock_transfer`.
 - Qty tidak boleh di bawah reservasi + hold aktif di lokasi itu
   (422 `STOCK_LOCATION_QTY_BELOW_BOOKED`). Field harga/nama/kode
   ditolak 422 (prohibited).

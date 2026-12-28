@@ -475,10 +475,14 @@ class ChecklistStockTransferLogTest extends TestCase
             'reason' => 'Isi gudang luar',
         ])->assertCreated();
 
-        // Admin_gudang edit qty gudangnya: tercatat.
+        // Admin_gudang edit qty gudangnya naik 8 -> 10: selisih 2
+        // pindahan dari store, tercatat transfer juga (total tetap).
         $this->as($agToken)->patchJson("/api/v1/admin-gudang/products/{$product->id}", [
             'quantity_pieces' => 10,
-        ])->assertOk();
+        ])->assertOk()
+            ->assertJsonPath('data.store_quantity_before', 12)
+            ->assertJsonPath('data.store_quantity_after', 10);
+        $this->assertSame(20, (int) $product->fresh()->sellable_stock);
 
         // Admin utama filter lokasi + item.
         $history = $this->as($this->adminToken)->getJson(
@@ -487,7 +491,15 @@ class ChecklistStockTransferLogTest extends TestCase
         )->assertOk();
         $types = collect($history->json('data.items'))->pluck('movement_type')->all();
         $this->assertContains('transfer_in', $types);
-        $transferIn = collect($history->json('data.items'))->firstWhere('movement_type', 'transfer_in');
+        // Dua transfer_in: transfer admin utama 5 -> 8 dan edit qty
+        // admin_gudang 8 -> 10, keduanya dari store ber-referensi
+        // stock_transfer dengan aktor masing-masing.
+        $transferIns = collect($history->json('data.items'))
+            ->where('movement_type', 'transfer_in')
+            ->sortBy('location_balance_before')
+            ->values();
+        $this->assertCount(2, $transferIns);
+        $transferIn = $transferIns[0];
         $this->assertSame($storeLocation->id, $transferIn['from_stock_location_id']);
         $this->assertSame($external->id, $transferIn['to_stock_location_id']);
         $this->assertSame(5, $transferIn['location_balance_before']);
@@ -495,11 +507,14 @@ class ChecklistStockTransferLogTest extends TestCase
         $this->assertSame($this->admin->id, $transferIn['actor']['id']);
         $this->assertNotNull($transferIn['created_at']);
         $this->assertSame('stock_transfer', $transferIn['reference_type']);
+        $this->assertSame(8, $transferIns[1]['location_balance_before']);
+        $this->assertSame(10, $transferIns[1]['location_balance_after']);
+        $this->assertNotSame($this->admin->id, $transferIns[1]['actor']['id']);
 
-        // Filter tipe.
+        // Filter tipe: pasangan transfer_out kedua transfer.
         $this->as($this->adminToken)->getJson(
             '/api/v1/admin/inventory/movements?movement_type=transfer_out&product_id='.$product->id
-        )->assertOk()->assertJsonPath('data.pagination.total', 1);
+        )->assertOk()->assertJsonPath('data.pagination.total', 2);
 
         // Admin_gudang hanya gudangnya; filter lokasi lain diabaikan/dipaksa.
         $own = $this->as($agToken)->getJson(

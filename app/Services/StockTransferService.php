@@ -15,15 +15,24 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 
 /**
- * Transfer stok lokasi store -> gudang luar oleh admin utama.
+ * Transfer stok antar lokasi di dalam satu store.
  *
- * Atomik dalam satu transaksi: qty fisik store berkurang dan gudang
- * luar bertambah sebesar qty yang sama; total agregat produk tidak
- * berubah. Qty tidak boleh melebihi stok TERSEDIA store (fisik -
- * reservasi pesanan - hold draft) agar barang yang sudah dibooking
- * tidak ikut berpindah. Tercatat di stock_transfers + dua baris
- * stock_movements (transfer_out/transfer_in, pair_group sama) +
- * audit log. Idempoten bila idempotency_key dikirim.
+ * Jalur masuknya dua, semantiknya satu — stok gudang luar adalah
+ * PINDAHAN dari store, bukan stok baru:
+ * - admin utama: transfer eksplisit store -> gudang luar
+ *   (transfer(), idempoten bila idempotency_key dikirim);
+ * - admin_gudang: tambah/edit qty gudang luarnya mengambil selisih
+ *   dari store, edit turun/hapus baris mengembalikan selisih/seluruh
+ *   qty ke store (AdminGudangProductController, memakai
+ *   recordTransfer() yang sama agar tidak dobel hitung).
+ *
+ * Atomik dalam satu transaksi: qty fisik asal berkurang dan tujuan
+ * bertambah sebesar qty yang sama; total agregat produk tidak
+ * berubah. Qty keluar tidak boleh melebihi stok TERSEDIA asal
+ * (fisik - reservasi pesanan - hold draft) agar barang yang sudah
+ * dibooking tidak ikut berpindah. Tercatat di stock_transfers + dua
+ * baris stock_movements (transfer_out/transfer_in, pair_group sama,
+ * referensi stock_transfer) + audit log.
  */
 class StockTransferService
 {
@@ -133,110 +142,17 @@ class StockTransferService
                     );
                 }
 
-                $this->stockLocations->ensureProductRows($product);
-                $fromRow = $this->lockRow($product, $fromLocation);
-                $toRow = $this->lockRow($product, $toLocation);
-                $fromBefore = (int) $fromRow->quantity_pieces;
-                $toBefore = (int) $toRow->quantity_pieces;
-                $fromReservedBefore = (int) $fromRow->reserved_pieces;
-                $toReservedBefore = (int) $toRow->reserved_pieces;
-
-                $fromRow->quantity_pieces = $fromBefore - $quantityPieces;
-                $fromRow->save();
-                $toRow->quantity_pieces = $toBefore + $quantityPieces;
-                $toRow->save();
-
-                $product->has_stock_history = true;
-                $product->inventory_revision = ((int) ($product->inventory_revision ?? 1)) + 1;
-                $product->save();
-
-                $transfer = StockTransfer::withoutGlobalScopes()->create([
-                    'store_id' => (int) $actor->store_id,
-                    'product_id' => (int) $product->id,
-                    'item_code_snapshot' => $product->item_code,
-                    'product_name_snapshot' => $product->name,
-                    'from_stock_location_id' => (int) $fromLocation->id,
-                    'to_stock_location_id' => (int) $toLocation->id,
-                    'quantity_pieces' => $quantityPieces,
-                    'from_balance_before' => $fromBefore,
-                    'from_balance_after' => $fromBefore - $quantityPieces,
-                    'to_balance_before' => $toBefore,
-                    'to_balance_after' => $toBefore + $quantityPieces,
-                    'reason' => $reason,
-                    'actor_id' => (int) $actor->id,
-                    'idempotency_key' => $idempotencyKey !== '' ? $idempotencyKey : null,
-                    'payload_hash' => $payloadHash,
-                ]);
-
-                $pairGroupId = (string) Str::uuid();
-                $aggregate = (int) $product->sellable_stock;
-                foreach ([
-                    [
-                        'stock_location_id' => (int) $fromLocation->id,
-                        'from_stock_location_id' => (int) $fromLocation->id,
-                        'to_stock_location_id' => (int) $toLocation->id,
-                        'movement_type' => StockMovement::TYPE_TRANSFER_OUT,
-                        'quantity_delta' => -$quantityPieces,
-                        'location_balance_before' => $fromBefore,
-                        'location_balance_after' => $fromBefore - $quantityPieces,
-                        'reserved_before' => $fromReservedBefore,
-                        'reserved_after' => $fromReservedBefore,
-                    ],
-                    [
-                        'stock_location_id' => (int) $toLocation->id,
-                        'from_stock_location_id' => (int) $fromLocation->id,
-                        'to_stock_location_id' => (int) $toLocation->id,
-                        'movement_type' => StockMovement::TYPE_TRANSFER_IN,
-                        'quantity_delta' => $quantityPieces,
-                        'location_balance_before' => $toBefore,
-                        'location_balance_after' => $toBefore + $quantityPieces,
-                        'reserved_before' => $toReservedBefore,
-                        'reserved_after' => $toReservedBefore,
-                    ],
-                ] as $movement) {
-                    StockMovement::withoutGlobalScopes()->create(array_merge($movement, [
-                        'store_id' => (int) $actor->store_id,
-                        'product_id' => (int) $product->id,
-                        'item_code_snapshot' => $product->item_code,
-                        'product_name_snapshot' => $product->name,
-                        'stock_bucket' => StockMovement::BUCKET_SELLABLE,
-                        'balance_before' => $aggregate,
-                        'balance_after' => $aggregate,
-                        'reference_type' => 'stock_transfer',
-                        'reference_id' => (int) $transfer->id,
-                        'pair_group_id' => $pairGroupId,
-                        'actor_id' => (int) $actor->id,
-                        'notes' => $reason,
-                    ]));
-                }
-
-                AuditLog::query()->create([
-                    'store_id' => $actor->store_id,
-                    'actor_id' => $actor->id,
-                    'target_type' => 'stock_transfer',
-                    'entity_id' => $transfer->id,
-                    'action' => 'stock_transfer.created',
-                    'changes' => [
-                        'product_id' => (int) $product->id,
-                        'item_code_snapshot' => $product->item_code,
-                        'from_stock_location_id' => (int) $fromLocation->id,
-                        'to_stock_location_id' => (int) $toLocation->id,
-                        'quantity_pieces' => $quantityPieces,
-                        'from_balance_before' => $fromBefore,
-                        'from_balance_after' => $fromBefore - $quantityPieces,
-                        'to_balance_before' => $toBefore,
-                        'to_balance_after' => $toBefore + $quantityPieces,
-                        'reason' => $reason,
-                    ],
-                    'ip_address' => $ipAddress,
-                    'user_agent' => $userAgent,
-                ]);
-
-                InventoryBroadcaster::dispatchAfterCommit(
-                    (int) $product->id,
-                    (int) $product->inventory_revision,
-                    'stock_transfer',
-                    (int) $actor->store_id,
+                $transfer = $this->recordTransfer(
+                    product: $product,
+                    fromLocation: $fromLocation,
+                    toLocation: $toLocation,
+                    quantityPieces: $quantityPieces,
+                    reason: $reason,
+                    actor: $actor,
+                    idempotencyKey: $idempotencyKey,
+                    payloadHash: $payloadHash,
+                    ipAddress: $ipAddress,
+                    userAgent: $userAgent,
                 );
 
                 $this->notifications->notifyChecklistLocationUsers(
@@ -279,6 +195,146 @@ class StockTransferService
 
             throw $e;
         }
+    }
+
+    /**
+     * Inti transfer antar lokasi: geser qty fisik asal -> tujuan dan
+     * catat stock_transfers + pasangan stock_movements
+     * (transfer_out/transfer_in, pair_group sama, referensi
+     * stock_transfer, qty sebelum/sesudah KEDUA lokasi, aktor).
+     * Total agregat produk tidak berubah.
+     *
+     * Wajib dipanggil di dalam transaksi pemanggil dengan baris
+     * product sudah dikunci (lockForUpdate) dan ketersediaan asal
+     * (fisik - reservasi - hold) sudah divalidasi pemanggil;
+     * $quantityPieces harus > 0. Dipakai transfer admin utama
+     * (store -> gudang luar) dan tambah/edit/hapus qty admin_gudang
+     * (store <-> gudang luarnya) agar kedua jalur konsisten dan
+     * tidak dobel hitung.
+     */
+    public function recordTransfer(
+        Product $product,
+        StockLocation $fromLocation,
+        StockLocation $toLocation,
+        int $quantityPieces,
+        string $reason,
+        User $actor,
+        ?string $idempotencyKey = null,
+        ?string $payloadHash = null,
+        ?string $ipAddress = null,
+        ?string $userAgent = null,
+        bool $writeAudit = true,
+        string $broadcastReason = 'stock_transfer',
+    ): StockTransfer {
+        $this->stockLocations->ensureProductRows($product);
+        $fromRow = $this->lockRow($product, $fromLocation);
+        $toRow = $this->lockRow($product, $toLocation);
+        $fromBefore = (int) $fromRow->quantity_pieces;
+        $toBefore = (int) $toRow->quantity_pieces;
+        $fromReservedBefore = (int) $fromRow->reserved_pieces;
+        $toReservedBefore = (int) $toRow->reserved_pieces;
+
+        $fromRow->quantity_pieces = $fromBefore - $quantityPieces;
+        $fromRow->save();
+        $toRow->quantity_pieces = $toBefore + $quantityPieces;
+        $toRow->save();
+
+        $product->has_stock_history = true;
+        $product->inventory_revision = ((int) ($product->inventory_revision ?? 1)) + 1;
+        $product->save();
+
+        $transfer = StockTransfer::withoutGlobalScopes()->create([
+            'store_id' => (int) $actor->store_id,
+            'product_id' => (int) $product->id,
+            'item_code_snapshot' => $product->item_code,
+            'product_name_snapshot' => $product->name,
+            'from_stock_location_id' => (int) $fromLocation->id,
+            'to_stock_location_id' => (int) $toLocation->id,
+            'quantity_pieces' => $quantityPieces,
+            'from_balance_before' => $fromBefore,
+            'from_balance_after' => $fromBefore - $quantityPieces,
+            'to_balance_before' => $toBefore,
+            'to_balance_after' => $toBefore + $quantityPieces,
+            'reason' => $reason,
+            'actor_id' => (int) $actor->id,
+            'idempotency_key' => $idempotencyKey !== null && $idempotencyKey !== '' ? $idempotencyKey : null,
+            'payload_hash' => $payloadHash,
+        ]);
+
+        $pairGroupId = (string) Str::uuid();
+        $aggregate = (int) $product->sellable_stock;
+        foreach ([
+            [
+                'stock_location_id' => (int) $fromLocation->id,
+                'from_stock_location_id' => (int) $fromLocation->id,
+                'to_stock_location_id' => (int) $toLocation->id,
+                'movement_type' => StockMovement::TYPE_TRANSFER_OUT,
+                'quantity_delta' => -$quantityPieces,
+                'location_balance_before' => $fromBefore,
+                'location_balance_after' => $fromBefore - $quantityPieces,
+                'reserved_before' => $fromReservedBefore,
+                'reserved_after' => $fromReservedBefore,
+            ],
+            [
+                'stock_location_id' => (int) $toLocation->id,
+                'from_stock_location_id' => (int) $fromLocation->id,
+                'to_stock_location_id' => (int) $toLocation->id,
+                'movement_type' => StockMovement::TYPE_TRANSFER_IN,
+                'quantity_delta' => $quantityPieces,
+                'location_balance_before' => $toBefore,
+                'location_balance_after' => $toBefore + $quantityPieces,
+                'reserved_before' => $toReservedBefore,
+                'reserved_after' => $toReservedBefore,
+            ],
+        ] as $movement) {
+            StockMovement::withoutGlobalScopes()->create(array_merge($movement, [
+                'store_id' => (int) $actor->store_id,
+                'product_id' => (int) $product->id,
+                'item_code_snapshot' => $product->item_code,
+                'product_name_snapshot' => $product->name,
+                'stock_bucket' => StockMovement::BUCKET_SELLABLE,
+                'balance_before' => $aggregate,
+                'balance_after' => $aggregate,
+                'reference_type' => 'stock_transfer',
+                'reference_id' => (int) $transfer->id,
+                'pair_group_id' => $pairGroupId,
+                'actor_id' => (int) $actor->id,
+                'notes' => $reason,
+            ]));
+        }
+
+        if ($writeAudit) {
+            AuditLog::query()->create([
+                'store_id' => $actor->store_id,
+                'actor_id' => $actor->id,
+                'target_type' => 'stock_transfer',
+                'entity_id' => $transfer->id,
+                'action' => 'stock_transfer.created',
+                'changes' => [
+                    'product_id' => (int) $product->id,
+                    'item_code_snapshot' => $product->item_code,
+                    'from_stock_location_id' => (int) $fromLocation->id,
+                    'to_stock_location_id' => (int) $toLocation->id,
+                    'quantity_pieces' => $quantityPieces,
+                    'from_balance_before' => $fromBefore,
+                    'from_balance_after' => $fromBefore - $quantityPieces,
+                    'to_balance_before' => $toBefore,
+                    'to_balance_after' => $toBefore + $quantityPieces,
+                    'reason' => $reason,
+                ],
+                'ip_address' => $ipAddress,
+                'user_agent' => $userAgent,
+            ]);
+        }
+
+        InventoryBroadcaster::dispatchAfterCommit(
+            (int) $product->id,
+            (int) $product->inventory_revision,
+            $broadcastReason,
+            (int) $actor->store_id,
+        );
+
+        return $transfer;
     }
 
     private function lockRow(Product $product, StockLocation $location): ProductStockLocation

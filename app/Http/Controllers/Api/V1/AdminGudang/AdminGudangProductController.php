@@ -11,6 +11,7 @@ use App\Models\StockMovement;
 use App\Models\User;
 use App\Services\AppNotificationService;
 use App\Services\StockLocationService;
+use App\Services\StockTransferService;
 use App\Support\ApiResponse;
 use App\Support\InventoryBroadcaster;
 use Illuminate\Http\JsonResponse;
@@ -22,15 +23,32 @@ use Illuminate\Support\Facades\DB;
  * qty stok di gudang luar tempat ia terikat. Tanpa harga jual/modal di
  * response, dan field master barang lain ditolak eksplisit.
  *
- * Qty yang diubah adalah qty fisik lokasi itu; total agregat
- * products.sellable_stock ikut bergeser sebesar selisihnya. Qty tidak
- * boleh diturunkan di bawah bagian yang sudah ter-reservasi pesanan
- * confirmed + ter-hold draft di lokasi itu.
+ * Semantik stok gudang luar = PINDAHAN dari store, bukan stok baru:
+ * - tambah item qty N / edit qty naik: selisihnya diambil dari lokasi
+ *   store (store 300 + tambah 5 -> store 295, gudang luar +5, total
+ *   agregat tetap 300). Ditolak 422 INSUFFICIENT_AVAILABLE_STOCK bila
+ *   selisih melebihi stok TERSEDIA store (fisik - reservasi pesanan
+ *   confirmed - hold draft di store).
+ * - edit qty turun: selisihnya kembali ke store.
+ * - hapus baris stok gudang luar: seluruh qty-nya kembali ke store.
+ * Semua atomik dalam satu transaksi dan tercatat sebagai transfer
+ * (stock_transfers + pasangan stock_movements transfer_out/
+ * transfer_in ber-referensi stock_transfer, aktor, qty sebelum/
+ * sesudah kedua lokasi) lewat StockTransferService yang sama dengan
+ * transfer admin utama, jadi kedua jalur tidak dobel hitung. Total
+ * agregat products.sellable_stock tidak pernah berubah di jalur ini;
+ * stok baru hanya masuk lewat penerimaan admin utama (initial-stock/
+ * restock berbiaya supplier) atau koreksi opname admin utama.
+ *
+ * Qty gudang luar tidak boleh diturunkan/dihapus di bawah bagian yang
+ * sudah ter-reservasi pesanan confirmed + ter-hold draft di lokasi
+ * itu.
  */
 class AdminGudangProductController extends Controller
 {
     public function __construct(
         private readonly StockLocationService $locations,
+        private readonly StockTransferService $transfers,
         private readonly AppNotificationService $notifications,
     ) {}
 
@@ -111,8 +129,9 @@ class AdminGudangProductController extends Controller
 
     /**
      * Tambahkan barang (yang sudah ada di katalog store) ke gudang luar
-     * ini dengan qty awal. Barang yang sudah ada di gudang ini ditolak;
-     * gunakan PATCH untuk mengubah qty-nya.
+     * ini dengan qty awal, dipindahkan dari stok tersedia store.
+     * Barang yang sudah ada di gudang ini ditolak; gunakan PATCH untuk
+     * mengubah qty-nya.
      */
     public function store(Request $request): JsonResponse
     {
@@ -163,8 +182,9 @@ class AdminGudangProductController extends Controller
     }
 
     /**
-     * Hapus barang dari gudang luar ini (baris stok lokasinya dibuang,
-     * total agregat berkurang sebesar qty lokasi itu). Ditolak bila
+     * Hapus barang dari gudang luar ini: seluruh qty baris stoknya
+     * KEMBALI ke lokasi store (transfer gudang luar -> store, total
+     * agregat tetap), lalu baris stok lokasinya dibuang. Ditolak bila
      * masih ada reservasi/hold aktif di lokasi ini.
      */
     public function destroy(Request $request, int $id): JsonResponse
@@ -203,37 +223,63 @@ class AdminGudangProductController extends Controller
             }
 
             $removedQty = (int) $row->quantity_pieces;
-            $aggregateBefore = (int) $product->sellable_stock;
+            $storeLocation = $this->locations->ensureStoreLocation((int) $actor->store_id);
+            $storeBefore = $this->storePhysicalPieces($product, $storeLocation);
+            $transferId = null;
+
+            if ($removedQty > 0) {
+                // Seluruh qty kembali ke store; baris gudang luar
+                // menjadi 0 lalu dibuang di bawah. Log transfer
+                // mencatat qty sebelum/sesudah kedua lokasi.
+                $transfer = $this->transfers->recordTransfer(
+                    product: $product,
+                    fromLocation: $location,
+                    toLocation: $storeLocation,
+                    quantityPieces: $removedQty,
+                    reason: "Barang dihapus dari {$location->label()} oleh {$actor->name}; qty kembali ke store",
+                    actor: $actor,
+                    ipAddress: $request->ip(),
+                    userAgent: $request->userAgent(),
+                    writeAudit: false,
+                    broadcastReason: 'external_warehouse_stock_removed',
+                );
+                $transferId = (int) $transfer->id;
+            } else {
+                // Hapus baris qty 0 tetap tercatat, tanpa transfer.
+                StockMovement::query()->create([
+                    'product_id' => $product->id,
+                    'stock_location_id' => $location->id,
+                    'from_stock_location_id' => $location->id,
+                    'to_stock_location_id' => $storeLocation->id,
+                    'item_code_snapshot' => $product->item_code,
+                    'product_name_snapshot' => $product->name,
+                    'stock_bucket' => StockMovement::BUCKET_SELLABLE,
+                    'movement_type' => 'external_warehouse_stock_removed',
+                    'quantity_delta' => 0,
+                    'balance_before' => (int) $product->sellable_stock,
+                    'balance_after' => (int) $product->sellable_stock,
+                    'location_balance_before' => 0,
+                    'location_balance_after' => 0,
+                    'reserved_before' => (int) $row->reserved_pieces,
+                    'reserved_after' => (int) $row->reserved_pieces,
+                    'reference_type' => 'stock_location',
+                    'reference_id' => $location->id,
+                    'actor_id' => $actor->id,
+                    'notes' => "Barang dihapus dari {$location->label()} oleh {$actor->name}",
+                ]);
+                $product->has_stock_history = true;
+                $product->inventory_revision = ((int) ($product->inventory_revision ?? 1)) + 1;
+                InventoryBroadcaster::dispatchAfterCommit(
+                    $product->id,
+                    (int) $product->inventory_revision,
+                    'external_warehouse_stock_removed',
+                );
+            }
+
             $row->delete();
 
-            $product->sellable_stock = $aggregateBefore - $removedQty;
-            $product->has_stock_history = true;
             $product->version = ((int) $product->version) + 1;
-            $product->inventory_revision = ((int) ($product->inventory_revision ?? 1)) + 1;
             $product->save();
-
-            // Hapus stok selalu tercatat, termasuk qty 0.
-            StockMovement::query()->create([
-                'product_id' => $product->id,
-                'stock_location_id' => $location->id,
-                'from_stock_location_id' => $location->id,
-                'to_stock_location_id' => null,
-                'item_code_snapshot' => $product->item_code,
-                'product_name_snapshot' => $product->name,
-                'stock_bucket' => StockMovement::BUCKET_SELLABLE,
-                'movement_type' => 'external_warehouse_stock_removed',
-                'quantity_delta' => -$removedQty,
-                'balance_before' => $aggregateBefore,
-                'balance_after' => (int) $product->sellable_stock,
-                'location_balance_before' => $removedQty,
-                'location_balance_after' => 0,
-                'reserved_before' => (int) $row->reserved_pieces,
-                'reserved_after' => (int) $row->reserved_pieces,
-                'reference_type' => 'stock_location',
-                'reference_id' => $location->id,
-                'actor_id' => $actor->id,
-                'notes' => "Barang dihapus dari {$location->label()} oleh {$actor->name}",
-            ]);
 
             AuditLog::query()->create([
                 'store_id' => $actor->store_id,
@@ -245,21 +291,23 @@ class AdminGudangProductController extends Controller
                     'stock_location_id' => (int) $location->id,
                     'location_name' => $location->name,
                     'removed_quantity_pieces' => $removedQty,
+                    'returned_to_store_quantity_pieces' => $removedQty,
+                    'store_stock_location_id' => (int) $storeLocation->id,
+                    'store_quantity_before' => $storeBefore,
+                    'store_quantity_after' => $storeBefore + $removedQty,
+                    'transfer_id' => $transferId,
                 ],
                 'ip_address' => $request->ip(),
                 'user_agent' => $request->userAgent(),
             ]);
 
-            InventoryBroadcaster::dispatchAfterCommit(
-                $product->id,
-                (int) $product->inventory_revision,
-                'external_warehouse_stock_removed',
-            );
-
             return [
                 'deleted' => true,
                 'product_id' => (int) $product->id,
                 'removed_quantity_pieces' => $removedQty,
+                'store_quantity_before' => $storeBefore,
+                'store_quantity_after' => $storeBefore + $removedQty,
+                'transfer_id' => $transferId,
                 'product' => $product,
             ];
         });
@@ -270,12 +318,16 @@ class AdminGudangProductController extends Controller
             return ApiResponse::error($code, $message, $status, $details);
         }
 
-        $this->notifyAdmins($actor, $location, $result['product'], 'dihapus dari gudang luar');
+        $this->notifyAdmins($actor, $location, $result['product'], 'dihapus dari gudang luar, qty-nya kembali ke store');
 
         return ApiResponse::success([
             'deleted' => true,
             'product_id' => $result['product_id'],
             'removed_quantity_pieces' => $result['removed_quantity_pieces'],
+            'returned_to_store_quantity_pieces' => $result['removed_quantity_pieces'],
+            'store_quantity_before' => $result['store_quantity_before'],
+            'store_quantity_after' => $result['store_quantity_after'],
+            'transfer_id' => $result['transfer_id'],
             'stock_location' => $location->toApiArray(),
         ]);
     }
@@ -305,6 +357,11 @@ class AdminGudangProductController extends Controller
     }
 
     /**
+     * Set qty absolut gudang luar sebagai pindahan dari/ke store:
+     * selisih naik diambil dari stok tersedia store (ditolak bila
+     * melebihi), selisih turun kembali ke store. Atomik + tercatat
+     * transfer; total agregat tidak berubah.
+     *
      * @return array<string, mixed>
      */
     private function setQuantity(
@@ -351,60 +408,108 @@ class AdminGudangProductController extends Controller
 
             $beforeQty = $row !== null ? (int) $row->quantity_pieces : 0;
             $delta = $quantityPieces - $beforeQty;
-            $aggregateBefore = (int) $product->sellable_stock;
+            $storeLocation = $this->locations->ensureStoreLocation((int) $actor->store_id);
+            $storeEntry = collect($this->locations->availabilityByLocation($product))
+                ->firstWhere('location.id', (int) $storeLocation->id);
+            $storeBefore = (int) ($storeEntry['quantity_pieces'] ?? 0);
+            $storeAvailable = (int) ($storeEntry['available_pieces'] ?? 0);
 
-            if ($row === null) {
-                $row = ProductStockLocation::withoutGlobalScopes()->create([
-                    'store_id' => (int) $actor->store_id,
-                    'product_id' => (int) $product->id,
-                    'stock_location_id' => (int) $location->id,
-                    'quantity_pieces' => $quantityPieces,
-                    'reserved_pieces' => 0,
-                ]);
+            if ($delta > $storeAvailable) {
+                return ['error' => [
+                    'INSUFFICIENT_AVAILABLE_STOCK',
+                    'Qty gudang luar melebihi stok tersedia di lokasi store (fisik dikurangi reservasi dan hold). Stok gudang luar adalah pindahan dari store, bukan stok baru.',
+                    422,
+                    [
+                        'product_id' => (int) $product->id,
+                        'from_stock_location_id' => (int) $storeLocation->id,
+                        'to_stock_location_id' => (int) $location->id,
+                        'physical_pieces' => $storeBefore,
+                        'reserved_pieces' => (int) ($storeEntry['reserved_pieces'] ?? 0),
+                        'held_pieces' => (int) ($storeEntry['held_pieces'] ?? 0),
+                        'available_pieces' => $storeAvailable,
+                        'requested_pieces' => $delta,
+                        'quantity_before' => $beforeQty,
+                        'quantity_after' => $quantityPieces,
+                    ],
+                ]];
+            }
+
+            $transferId = null;
+            $reasonText = $reason !== null && trim($reason) !== ''
+                ? trim($reason)
+                : ($delta >= 0
+                    ? "Qty {$location->label()} ditambah dari store oleh {$actor->name}"
+                    : "Qty {$location->label()} dikurangi, selisih kembali ke store oleh {$actor->name}");
+
+            if ($delta > 0) {
+                $transfer = $this->transfers->recordTransfer(
+                    product: $product,
+                    fromLocation: $storeLocation,
+                    toLocation: $location,
+                    quantityPieces: $delta,
+                    reason: $reasonText,
+                    actor: $actor,
+                    ipAddress: $request->ip(),
+                    userAgent: $request->userAgent(),
+                    writeAudit: false,
+                    broadcastReason: 'external_warehouse_adjustment',
+                );
+                $transferId = (int) $transfer->id;
+            } elseif ($delta < 0) {
+                $transfer = $this->transfers->recordTransfer(
+                    product: $product,
+                    fromLocation: $location,
+                    toLocation: $storeLocation,
+                    quantityPieces: -$delta,
+                    reason: $reasonText,
+                    actor: $actor,
+                    ipAddress: $request->ip(),
+                    userAgent: $request->userAgent(),
+                    writeAudit: false,
+                    broadcastReason: 'external_warehouse_adjustment',
+                );
+                $transferId = (int) $transfer->id;
             } else {
-                $row->quantity_pieces = $quantityPieces;
-                $row->save();
+                // Tanpa perubahan qty tidak ada transfer; baris lokasi
+                // tetap dibuat bila belum ada (tambah qty 0) dan
+                // penyesuaian delta 0 tetap tercatat log.
+                if ($row === null) {
+                    $row = ProductStockLocation::withoutGlobalScopes()->create([
+                        'store_id' => (int) $actor->store_id,
+                        'product_id' => (int) $product->id,
+                        'stock_location_id' => (int) $location->id,
+                        'quantity_pieces' => $quantityPieces,
+                        'reserved_pieces' => 0,
+                    ]);
+                }
+
+                StockMovement::query()->create([
+                    'product_id' => $product->id,
+                    'stock_location_id' => $location->id,
+                    'from_stock_location_id' => $storeLocation->id,
+                    'to_stock_location_id' => $location->id,
+                    'item_code_snapshot' => $product->item_code,
+                    'product_name_snapshot' => $product->name,
+                    'stock_bucket' => StockMovement::BUCKET_SELLABLE,
+                    'movement_type' => 'external_warehouse_adjustment',
+                    'quantity_delta' => 0,
+                    'balance_before' => (int) $product->sellable_stock,
+                    'balance_after' => (int) $product->sellable_stock,
+                    'location_balance_before' => $beforeQty,
+                    'location_balance_after' => $quantityPieces,
+                    'reserved_before' => (int) $row->reserved_pieces,
+                    'reserved_after' => (int) $row->reserved_pieces,
+                    'reference_type' => 'stock_location',
+                    'reference_id' => $location->id,
+                    'actor_id' => $actor->id,
+                    'notes' => $reasonText,
+                ]);
             }
 
             if ($delta !== 0) {
-                $product->sellable_stock = $aggregateBefore + $delta;
-                $product->has_stock_history = true;
                 $product->version = ((int) $product->version) + 1;
-                $product->inventory_revision = ((int) ($product->inventory_revision ?? 1)) + 1;
                 $product->save();
-
-                InventoryBroadcaster::dispatchAfterCommit(
-                    $product->id,
-                    (int) $product->inventory_revision,
-                    'external_warehouse_adjustment',
-                );
             }
-
-            // Tambah/edit qty selalu tercatat log pergerakan,
-            // termasuk edit tanpa perubahan qty (delta 0).
-            StockMovement::query()->create([
-                'product_id' => $product->id,
-                'stock_location_id' => $location->id,
-                'from_stock_location_id' => $delta < 0 ? $location->id : null,
-                'to_stock_location_id' => $delta >= 0 ? $location->id : null,
-                'item_code_snapshot' => $product->item_code,
-                'product_name_snapshot' => $product->name,
-                'stock_bucket' => StockMovement::BUCKET_SELLABLE,
-                'movement_type' => 'external_warehouse_adjustment',
-                'quantity_delta' => $delta,
-                'balance_before' => $aggregateBefore,
-                'balance_after' => (int) $product->sellable_stock,
-                'location_balance_before' => $beforeQty,
-                'location_balance_after' => $quantityPieces,
-                'reserved_before' => (int) $row->reserved_pieces,
-                'reserved_after' => (int) $row->reserved_pieces,
-                'reference_type' => 'stock_location',
-                'reference_id' => $location->id,
-                'actor_id' => $actor->id,
-                'notes' => $reason !== null && trim($reason) !== ''
-                    ? trim($reason)
-                    : "Qty {$location->label()} disesuaikan oleh {$actor->name}",
-            ]);
 
             AuditLog::query()->create([
                 'store_id' => $actor->store_id,
@@ -417,6 +522,11 @@ class AdminGudangProductController extends Controller
                     'location_name' => $location->name,
                     'quantity_before' => $beforeQty,
                     'quantity_after' => $quantityPieces,
+                    'delta_pieces' => $delta,
+                    'store_stock_location_id' => (int) $storeLocation->id,
+                    'store_quantity_before' => $storeBefore,
+                    'store_quantity_after' => $storeBefore - $delta,
+                    'transfer_id' => $transferId,
                     'reason' => $reason,
                 ],
                 'ip_address' => $request->ip(),
@@ -430,8 +540,19 @@ class AdminGudangProductController extends Controller
                 'quantity_before' => $beforeQty,
                 'quantity_after' => $quantityPieces,
                 'delta' => $delta,
+                'store_quantity_before' => $storeBefore,
+                'store_quantity_after' => $storeBefore - $delta,
+                'transfer_id' => $transferId,
             ];
         });
+    }
+
+    private function storePhysicalPieces(Product $product, StockLocation $storeLocation): int
+    {
+        $entry = collect($this->locations->availabilityByLocation($product))
+            ->firstWhere('location.id', (int) $storeLocation->id);
+
+        return (int) ($entry['quantity_pieces'] ?? 0);
     }
 
     /**
@@ -456,6 +577,9 @@ class AdminGudangProductController extends Controller
             'product' => $this->present($result['product'], $location),
             'quantity_before' => $result['quantity_before'],
             'quantity_after' => $result['quantity_after'],
+            'store_quantity_before' => $result['store_quantity_before'],
+            'store_quantity_after' => $result['store_quantity_after'],
+            'transfer_id' => $result['transfer_id'],
         ], $status);
     }
 

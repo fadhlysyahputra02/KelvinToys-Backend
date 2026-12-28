@@ -252,8 +252,11 @@ Route::prefix('v1')->group(function (): void {
         });
 
     // Stok gudang luar untuk admin_gudang: tambah/hapus/edit qty di
-    // gudang luar tempat ia terikat saja (tanpa harga/modal). Belum
-    // terikat ditolak 403 ADMIN_GUDANG_LOCATION_REQUIRED.
+    // gudang luar tempat ia terikat saja (tanpa harga/modal).
+    // Semantiknya pindahan dari store, bukan stok baru: naik
+    // mengambil dari stok tersedia store, turun/hapus kembali ke
+    // store, tercatat transfer. Belum terikat ditolak 403
+    // ADMIN_GUDANG_LOCATION_REQUIRED.
     Route::prefix('admin-gudang/products')
         ->middleware(['auth:sanctum', 'auth.session_valid', 'role:'.User::ROLE_ADMIN_GUDANG, 'throttle:warehouse-actions'])
         ->group(function (): void {
