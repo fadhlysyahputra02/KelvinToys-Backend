@@ -381,4 +381,98 @@ class AdminGudangStockTransferSemanticsTest extends TestCase
         $this->assertNull($this->locationQty($product, $this->external));
         $this->assertSame(10, (int) $product->fresh()->sellable_stock);
     }
+
+    public function test_products_payload_includes_store_available_pieces_without_prices(): void
+    {
+        // Barang katalog yang BELUM ada di gudang luar: fisik store
+        // 20, reservasi confirmed 5, hold draft 3 -> tersedia store
+        // 12. Dialog Tambah Barang harus sudah punya angka ini.
+        $catalog = $this->makeProduct('SEM-AVAIL-CATALOG', 20);
+
+        $orderId = $this->draftOrder($catalog, 5);
+        $this->as($this->salesToken)
+            ->postJson("/api/v1/orders/{$orderId}/confirm", [
+                'idempotency_key' => 'confirm-'.Str::lower(Str::random(12)),
+                'version' => 1,
+            ])
+            ->assertOk();
+
+        $draftId = $this->draftOrder($catalog, 1);
+        $this->as($this->salesToken)
+            ->putJson("/api/v1/orders/{$draftId}/hold-line", [
+                'idempotency_key' => 'hold-'.Str::lower(Str::random(12)),
+                'version' => 1,
+                'product_id' => $catalog->id,
+                'input_quantity' => 3,
+                'input_unit' => 'pcs',
+            ])
+            ->assertOk();
+
+        $list = $this->as($this->adminGudangToken)
+            ->getJson('/api/v1/admin-gudang/products?search=SEM-AVAIL-CATALOG')
+            ->assertOk()
+            ->assertJsonPath('data.items.0.in_stock_location', false)
+            ->assertJsonPath('data.items.0.quantity_pieces', 0)
+            ->assertJsonPath('data.items.0.store_available_pieces', 12)
+            ->assertJsonMissingPath('data.items.0.selling_price_piece')
+            ->assertJsonMissingPath('data.items.0.selling_price_box')
+            ->assertJsonMissingPath('data.items.0.latest_cost_piece')
+            ->assertJsonMissingPath('data.items.0.cost');
+
+        // Rincian lokasi lain tidak dibuka: hanya entry gudang luar
+        // sendiri, angka store hanya lewat store_available_pieces.
+        $locations = $list->json('data.items.0.stock_locations');
+        $this->assertCount(1, $locations);
+        $this->assertSame((int) $this->external->id, (int) $locations[0]['id']);
+
+        // Detail barang katalog yang sama membawa angka yang sama.
+        $this->as($this->adminGudangToken)
+            ->getJson("/api/v1/admin-gudang/products/{$catalog->id}")
+            ->assertOk()
+            ->assertJsonPath('data.product.in_stock_location', false)
+            ->assertJsonPath('data.product.store_available_pieces', 12)
+            ->assertJsonMissingPath('data.product.selling_price_piece')
+            ->assertJsonMissingPath('data.product.latest_cost_piece');
+
+        // Angka yang ditampilkan konsisten dengan batas transfer:
+        // memindahkan 13 ditolak, 12 persis boleh.
+        $this->as($this->adminGudangToken)
+            ->postJson('/api/v1/admin-gudang/products', [
+                'product_id' => $catalog->id,
+                'quantity_pieces' => 13,
+            ])
+            ->assertStatus(422)
+            ->assertJsonPath('error.code', 'INSUFFICIENT_AVAILABLE_STOCK')
+            ->assertJsonPath('error.details.available_pieces', 12);
+
+        // Barang yang sudah di gudang luar: response POST/PATCH dan
+        // daftar has_stock memuat sisa tersedia store setelah
+        // pindahan (store 300 -> tambah 5 -> tersedia 295 -> edit
+        // naik ke 12 -> tersedia 288).
+        $inWarehouse = $this->makeProduct('SEM-AVAIL-IN', 300);
+
+        $this->as($this->adminGudangToken)
+            ->postJson('/api/v1/admin-gudang/products', [
+                'product_id' => $inWarehouse->id,
+                'quantity_pieces' => 5,
+            ])
+            ->assertCreated()
+            ->assertJsonPath('data.product.quantity_pieces', 5)
+            ->assertJsonPath('data.product.store_available_pieces', 295)
+            ->assertJsonMissingPath('data.product.selling_price_piece')
+            ->assertJsonMissingPath('data.product.latest_cost_piece');
+
+        $this->as($this->adminGudangToken)
+            ->getJson('/api/v1/admin-gudang/products?has_stock=1&search=SEM-AVAIL-IN')
+            ->assertOk()
+            ->assertJsonPath('data.items.0.in_stock_location', true)
+            ->assertJsonPath('data.items.0.quantity_pieces', 5)
+            ->assertJsonPath('data.items.0.store_available_pieces', 295);
+
+        $this->as($this->adminGudangToken)
+            ->patchJson("/api/v1/admin-gudang/products/{$inWarehouse->id}", ['quantity_pieces' => 12])
+            ->assertOk()
+            ->assertJsonPath('data.product.quantity_pieces', 12)
+            ->assertJsonPath('data.product.store_available_pieces', 288);
+    }
 }

@@ -43,6 +43,14 @@ use Illuminate\Support\Facades\DB;
  * Qty gudang luar tidak boleh diturunkan/dihapus di bawah bagian yang
  * sudah ter-reservasi pesanan confirmed + ter-hold draft di lokasi
  * itu.
+ *
+ * Setiap item response (daftar katalog/picker termasuk barang yang
+ * belum ada di gudang luar, detail, dan response POST/PATCH)
+ * memuat store_available_pieces: stok tersedia store (fisik −
+ * reservasi confirmed − hold draft di store), batas selisih yang
+ * boleh dipindahkan, agar dialog pindahan bisa menampilkan stok
+ * store tersedia dan perkiraan sisa dari data asli. Tanpa harga/
+ * modal dan tanpa rincian lokasi lain.
  */
 class AdminGudangProductController extends Controller
 {

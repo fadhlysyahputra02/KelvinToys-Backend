@@ -131,6 +131,19 @@ DELETE /admin-gudang/products/{productId}
   `held_pieces`, `available_pieces`, `in_stock_location`, plus field
   qty lama `sellable_stock`/`available_stock` yang kini berarti qty
   lokasi tersebut. Tanpa harga/modal.
+- Setiap item juga memuat `store_available_pieces`: stok tersedia
+  store (fisik store − reservasi pesanan confirmed − hold draft di
+  store), yaitu batas selisih yang boleh dipindahkan ke gudang
+  luar. Field ini ada di daftar katalog/picker (tanpa `has_stock`,
+  termasuk barang yang belum ada di gudang luar — untuk dialog
+  Tambah Barang), daftar `has_stock=1`, detail
+  `GET /admin-gudang/products/{id}`, dan `data.product` response
+  POST/PATCH (nilai sesudah pindahan). Dialog pindahan menampilkan
+  stok store tersedia dari field ini dan perkiraan sisa =
+  `store_available_pieces` − selisih qty yang diminta; jangan
+  menghitung dari qty gudang luar atau total agregat. Rincian
+  lokasi lain tetap tidak dibuka (`stock_locations` hanya entry
+  gudang luar sendiri).
 - POST menambahkan barang katalog yang belum ada di gudang itu
   (422 `PRODUCT_ALREADY_IN_STOCK_LOCATION` bila sudah ada; pakai
   PATCH). PATCH mengeset qty absolut. DELETE membuang baris stok

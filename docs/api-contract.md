@@ -705,7 +705,15 @@ akses karyawan hanya `sales` dan/atau `admin_gudang`.
   `transfer_out`/`transfer_in` ber-referensi `stock_transfer`);
   response menyertakan `quantity_before/after` (gudang luar),
   `store_quantity_before/after`, dan `transfer_id` (`null` bila qty
-  tidak berubah). Qty gudang luar tetap tidak boleh di bawah
+  tidak berubah). Setiap item `GET /api/v1/admin-gudang/products`
+  (daftar katalog/picker termasuk barang yang belum ada di gudang
+  luar, dan daftar `has_stock=1`), `GET
+  /api/v1/admin-gudang/products/{id}`, serta `data.product` response
+  POST/PATCH memuat `store_available_pieces` per item: stok
+  tersedia store (fisik store − reservasi pesanan confirmed − hold
+  draft di store), batas selisih yang boleh dipindahkan (response
+  POST/PATCH: nilai sesudah pindahan), tanpa harga/modal dan tanpa
+  rincian lokasi lain. Qty gudang luar tetap tidak boleh di bawah
   reservasi + hold lokasi itu (`422
   STOCK_LOCATION_QTY_BELOW_BOOKED`). Stok baru hanya masuk lewat
   penerimaan admin utama (`initial-stock`/`restock`, boleh diarahkan
