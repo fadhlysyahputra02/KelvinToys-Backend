@@ -205,6 +205,21 @@ class EndToEndBusinessFlowTest extends TestCase
             ->assertOk()
             ->assertJsonPath('data.totals.net_total', '54000.00');
 
+        // Checklist kedua pesanan dilengkapi admin utama: stok baru
+        // berkurang sekarang (retur sellable menjadi offset).
+        foreach ([$orderAId, $orderBId] as $checklistOrderId) {
+            $detail = $this->authAs($admin)
+                ->getJson("/api/v1/checklists/{$checklistOrderId}")->assertOk();
+            foreach ($detail->json('data.checklist_detail.groups.0.items') as $item) {
+                $this->authAs($admin)->patchJson(
+                    "/api/v1/checklists/{$checklistOrderId}/items/{$item['id']}",
+                    ['is_checked' => true],
+                )->assertOk();
+            }
+            $this->authAs($admin)->postJson("/api/v1/checklists/{$checklistOrderId}/complete")
+                ->assertOk();
+        }
+
         // Assert exact final inventory state
         $product->refresh();
         $this->assertSame(23, $product->sellable_stock);

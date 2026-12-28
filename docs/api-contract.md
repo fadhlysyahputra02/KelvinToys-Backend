@@ -624,10 +624,123 @@ Endpoint orkestrasi untuk membuat barang baru beserta modal opsional dan stok aw
 
 ---
 
-## 19. Role Gudang (`warehouse`): Qty Barang & Checklist Pengambilan
+## 19. Checklist, Admin Gudang, Transfer & Riwayat Stok
 
-- **Akun gudang (admin saja, terikat toko admin):** `GET/POST /api/v1/admin/warehouse-users`, `PATCH /api/v1/admin/warehouse-users/{id}` (nama), `PATCH .../{id}/status`, `POST .../{id}/reset-password`, `DELETE .../{id}` (tanpa riwayat = hapus permanen; berriwayat checklist/penyesuaian stok/audit = dinonaktifkan + sesi dicabut). Pola sama dengan akun sales. Login gudang terkunci satu perangkat seperti sales (`409 ACCOUNT_ALREADY_LOGGED_IN`).
-- **Akun karyawan multi-akses (admin saja, terikat toko admin):** `GET/POST /api/v1/admin/employees`, `PATCH /api/v1/admin/employees/{id}` (`name?`, `username?`, `accesses?`, `stock_location_id?`, `is_active?`), `POST .../{id}/reset-password`, `DELETE .../{id}`. Satu akun boleh memegang kombinasi akses `sales`/`warehouse`/`admin_gudang` (minimal satu); payload user menyertakan `accesses` (daftar lengkap) dan `role` (role utama, kompatibilitas lama). Akses `admin_gudang` wajib `stock_location_id` gudang luar aktif milik store sendiri, tanpa akses itu `stock_location_id` disimpan `null`. Mencabut akses langsung berlaku request berikutnya (`403` di endpoint akses itu) tanpa mencabut sesi/akses lain; nonaktif/reset/hapus mencabut sesi, hapus berriwayat hanya menonaktifkan. Endpoint akun sales/gudang lama tetap jalan dan mengenali akun multi-akses terkait. Detail: [`docs/frontend-gudang-luar-handoff.md`](frontend-gudang-luar-handoff.md).
-- **Barang gudang (gudang saja):** `GET /api/v1/warehouse/products`, `GET /api/v1/warehouse/products/{id}` — qty saja (layak jual, dibooking, tersedia, tidak layak jual, isi dus, `version`), tanpa harga/modal. `POST /api/v1/warehouse/products/{id}/adjust-qty` dengan `idempotency_key`, `stock_bucket` (`sellable`|`unsellable`, default `sellable`), `counted_physical_qty` (pcs hasil hitung fisik), `expected_version`, `expected_system_balance`, `reason` wajib. Field master lain (`name`, `item_code`, `pieces_per_box`, `selling_price_*`, `latest_cost_piece`, `cost`, `is_active`) ditolak `422`. Jalur sama dengan penyesuaian admin: tidak boleh di bawah reservasi+hold (`422 ADJUSTMENT_BELOW_RESERVED_STOCK`), snapshot basi `409`, tercatat di `stock_operations`/`stock_movements`/audit, admin dinotifikasi (`warehouse_stock.adjusted`).
-- **Checklist gudang:** `GET /api/v1/warehouse/checklists?status=pending|completed|all&search=` dan `GET /api/v1/warehouse/checklists/{orderId}` boleh diakses gudang + admin (admin memantau); `PATCH /api/v1/warehouse/checklists/{orderId}/items/{itemId}` (`is_checked`), `POST .../complete`, `POST .../reopen` khusus gudang. Hanya pesanan `confirmed`/`finalized` toko yang sama; draft/`cancelled` ditolak `422 ORDER_NOT_ELIGIBLE`, toko lain `404`. Selesai wajib semua item tercentang (`422 CHECKLIST_INCOMPLETE`), idempoten, terkunci setelah selesai (`422 CHECKLIST_COMPLETED`) sampai dibuka lagi. State tersimpan di `warehouse_checklists` + `warehouse_checklist_items` (snapshot qty per item, siapa+kapan mencentang/menyelesaikan). Payload tanpa harga/total pesanan.
-- **Notifikasi:** pesanan terkonfirmasi/final memberi tahu gudang (`warehouse_checklist.ready`, target `/gudang/checklist/{orderId}`); checklist selesai memberi tahu admin (target `/admin/checklist-gudang/{orderId}`) dan sales pemilik. Route bersama lama (`/products`, `/inventory`, `/orders`, `/customers`, `/sales`, `/returns`, `/recovery`) kini eksplisit admin+sales sehingga gudang ditolak `403`.
+Role `warehouse` (gudang lama) **dihapus**. Role tersisa:
+`administrator` (admin utama), `admin_gudang`, `sales`. Checklist
+akses karyawan hanya `sales` dan/atau `admin_gudang`.
+
+- **Endpoint lama ditolak:** `ANY /api/v1/admin/warehouse-users/{any?}`
+  dan `ANY /api/v1/warehouse/products/{any?}` mengembalikan
+  `410` dengan `error.code = ROLE_WAREHOUSE_REMOVED` (setelah
+  autentikasi). Akun manual ber-role/access `warehouse` tidak punya
+  akses apa pun (`accesses: []`).
+- **Migrasi akun lama:** akun `warehouse` diubah menjadi
+  `admin_gudang`; bila store punya gudang luar aktif, ditugaskan ke
+  yang pertama (id terkecil) kecuali sudah terikat gudang luar aktif
+  yang valid. Bila store belum punya gudang luar aktif, akun menjadi
+  `admin_gudang` **belum terikat** (`admin_gudang_unbound: true`,
+  `stock_location_id: null`) dan ditolak `403
+  ADMIN_GUDANG_LOCATION_REQUIRED` untuk checklist/stok/riwayat sampai
+  admin utama menugaskan lewat `PATCH /api/v1/admin/employees/{id}`
+  `{stock_location_id}`. Akses `sales` yang sudah ada dipertahankan.
+- **Akun karyawan multi-akses (admin saja):**
+  `GET/POST /api/v1/admin/employees`,
+  `PATCH /api/v1/admin/employees/{id}` (`name?`, `username?`,
+  `accesses?` subset `sales`/`admin_gudang`, `stock_location_id?`,
+  `is_active?`), `POST .../{id}/reset-password`, `DELETE .../{id}`.
+  Buat baru akses `admin_gudang` wajib `stock_location_id` gudang
+  luar aktif store sendiri (`422 STOCK_LOCATION_REQUIRED` /
+  `STOCK_LOCATION_INVALID`); tanpa akses itu `stock_location_id`
+  disimpan `null`. Payload user: `role`, `accesses`,
+  `stock_location_id`, `stock_location`, `admin_gudang_unbound`.
+- **Checklist:** jalur kanonis `GET /api/v1/checklists`,
+  `GET /api/v1/checklists/{orderId}`,
+  `PATCH /api/v1/checklists/{orderId}/items/{itemId}` (`is_checked`),
+  `POST /api/v1/checklists/{orderId}/complete`,
+  `POST /api/v1/checklists/{orderId}/reopen`; alias lama
+  `/api/v1/warehouse/checklists/...` tetap jalan dengan otorisasi
+  yang sama. Admin utama melihat & memutasi **semua lokasi**;
+  `admin_gudang` hanya gudang luar yang ditugaskan (item lokasi lain
+  `404`). Complete/reopen admin utama wajib `stock_location_id` bila
+  pesanan punya lebih dari satu checklist lokasi (`422
+  CHECKLIST_LOCATION_REQUIRED`); satu lokasi boleh dihilangkan.
+  Grup checklist menyertakan `can_mutate`, `stock_deducted`,
+  `stock_deducted_at`, `stock_deducted_by`. Response complete
+  menyertakan `data.stock_deduction = {deducted_pieces,
+  already_deducted, movements[]}`.
+- **Timing pengurangan stok:** stok fisik per lokasi
+  (`quantity_pieces`/`physical_pieces`, agregat `sellable_stock`)
+  hanya berkurang setelah checklist lokasi itu lengkap
+  terkonfirmasi, tepat sekali (complete ulang/reopen-complete tidak
+  mengurangi lagi). Sebelum lengkap, alokasi menjadi reservasi
+  (`reserved_pieces`/`reserved_stock`) yang mencegah oversell;
+  payload produk membedakan fisik vs `available_pieces` /
+  `total_available_pieces`. Finalize/invoice **tidak** mengurangi
+  stok. Cancel/revisi sebelum lengkap melepas reservasi tanpa
+  mengurangi fisik; sesudah lengkap bagian terkurangi di-restock ke
+  lokasi asal. Retur sellable sebelum checklist menjadi *return
+  offset* (fisik tidak bertambah, checklist kelak tidak mengurangi
+  bagian itu); sesudah checklist di-restock ke lokasi asal.
+- **Realtime checklist:** event `warehouse_checklist.changed` pada
+  channel privat `store.{storeId}.checklists.updates` dan
+  `store.{storeId}.checklists.order.{orderId}` (admin utama store
+  yang sama + admin_gudang terikat store yang sama). Payload:
+  `{order_id, order_number, action, checklist:{id, location, status,
+  total_items, checked_items, completed_by, completed_at,
+  stock_deducted, stock_deducted_at, stock_deducted_by}, actor_id,
+  server_time}` tanpa `can_mutate` (bergantung penerima).
+- **Stok gudang luar admin_gudang = pindahan dari store, bukan stok
+  baru:** `POST /api/v1/admin-gudang/products` (tambah item qty N)
+  dan `PATCH /api/v1/admin-gudang/products/{id}` edit qty naik
+  mengambil selisihnya dari stok **tersedia** store (fisik −
+  reservasi − hold; contoh store 300 + tambah 5 → store 295, gudang
+  luar +5, total agregat tetap 300). Selisih melebihi tersedia
+  ditolak `422 INSUFFICIENT_AVAILABLE_STOCK` dengan detail
+  `physical_pieces`/`reserved_pieces`/`held_pieces`/
+  `available_pieces`/`requested_pieces`. Edit qty turun
+  mengembalikan selisih ke store; `DELETE` baris stok gudang luar
+  mengembalikan seluruh qty ke store. Semua atomik dan tercatat
+  sebagai transfer (`stock_transfers` + pasangan movement
+  `transfer_out`/`transfer_in` ber-referensi `stock_transfer`);
+  response menyertakan `quantity_before/after` (gudang luar),
+  `store_quantity_before/after`, dan `transfer_id` (`null` bila qty
+  tidak berubah). Setiap item `GET /api/v1/admin-gudang/products`
+  (daftar katalog/picker termasuk barang yang belum ada di gudang
+  luar, dan daftar `has_stock=1`), `GET
+  /api/v1/admin-gudang/products/{id}`, serta `data.product` response
+  POST/PATCH memuat `store_available_pieces` per item: stok
+  tersedia store (fisik store − reservasi pesanan confirmed − hold
+  draft di store), batas selisih yang boleh dipindahkan (response
+  POST/PATCH: nilai sesudah pindahan), tanpa harga/modal dan tanpa
+  rincian lokasi lain. Qty gudang luar tetap tidak boleh di bawah
+  reservasi + hold lokasi itu (`422
+  STOCK_LOCATION_QTY_BELOW_BOOKED`). Stok baru hanya masuk lewat
+  penerimaan admin utama (`initial-stock`/`restock`, boleh diarahkan
+  ke gudang luar sebagai stok supplier baru berbiaya) atau koreksi
+  opname admin utama — bukan lewat admin_gudang.
+- **Transfer store → gudang luar (admin utama):**
+  `GET /api/v1/admin/inventory/transfers`,
+  `POST /api/v1/admin/inventory/transfers` dengan `product_id`,
+  `to_stock_location_id` (gudang luar aktif store sendiri),
+  `quantity_pieces` (>0, tidak melebihi stok tersedia store),
+  `reason` wajib, `idempotency_key?` (8–128 karakter; replay payload
+  sama mengembalikan transfer yang sama `idempotent_replay: true`,
+  payload beda `409 IDEMPOTENCY_CONFLICT`). Atomik: store berkurang,
+  gudang luar bertambah, agregat tidak berubah.
+- **Riwayat pergerakan stok:** admin utama
+  `GET /api/v1/admin/inventory/movements`, admin_gudang
+  `GET /api/v1/admin-gudang/stock-movements` (dipaksa hanya gudang
+  terikatnya, termasuk movement yang menyentuh gudang itu sebagai
+  asal/tujuan). Filter: `product_id`, `stock_location_id`,
+  `movement_type`, `stock_bucket`, `reference_type`, `reference_id`,
+  `date_from`, `date_to`, `per_page`. Tiap baris: `movement_type`
+  (`checklist_deduction`, `transfer_out`, `transfer_in`,
+  `reservation_released`, `cancel_restock`, `revision_restock`,
+  `return_offset`, plus tipe lama), `quantity_delta`,
+  `stock_location_id`, `from_stock_location_id`,
+  `to_stock_location_id`, `location_balance_before/after`,
+  `reserved_before/after`, `balance_before/after` (agregat),
+  `reference_type/id`, `actor{id,name,username}`, `notes`,
+  `created_at`.
+- **Nilai Uang:** Selalu disimpan dan dihitung menggunakan **presisi fixed-point / `DECIMAL`** (mis. `DECIMAL(15, 2)` di MySQL atau `brick/math` / integer sen/rupiah konsisten), **bukan floating-point biner (`FLOAT` / `DOUBLE`)** untuk mencegah galat pembulatan.

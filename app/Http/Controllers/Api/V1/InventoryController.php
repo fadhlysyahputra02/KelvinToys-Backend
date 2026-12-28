@@ -42,7 +42,7 @@ class InventoryController extends Controller
             ->with('stockLocationRows')
             ->withSum('activeTemporaryHolds as temp_reserved_stock', 'held_pieces');
 
-        if ($user->isSales() || $user->isWarehouse()) {
+        if ($user->isSales()) {
             $query->where('is_active', true);
         } elseif (array_key_exists('is_active', $validated)) {
             $query->where('is_active', (bool) $validated['is_active']);
@@ -67,10 +67,10 @@ class InventoryController extends Controller
         $query->orderBy($sortBy, $sortDir)->orderBy('id', 'asc');
         $paginator = $query->paginate($perPage);
 
-        // Endpoint ini jalur admin/sales: akun multi-akses
-        // sales+warehouse tetap menerima tampilan sales (dengan
-        // harga); tampilan gudang tanpa harga hanya untuk akun
-        // gudang murni lewat endpoint warehouse.
+        // Endpoint ini jalur admin utama/sales: akun multi-akses
+        // sales+admin_gudang menerima tampilan sales (dengan harga)
+        // di sini; tampilan admin_gudang tanpa harga lewat endpoint
+        // admin-gudang/products.
         $items = collect($paginator->items())->map(
             fn (Product $product): array => $user->isAdministrator()
                 ? $product->toAdminInventoryArray()
@@ -98,7 +98,7 @@ class InventoryController extends Controller
         $query = Product::query()
             ->with('stockLocationRows')
             ->withSum('activeTemporaryHolds as temp_reserved_stock', 'held_pieces');
-        if ($user->isSales() || $user->isWarehouse()) {
+        if ($user->isSales()) {
             $query->where('is_active', true);
         }
 

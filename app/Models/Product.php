@@ -166,6 +166,16 @@ class Product extends Model
      * Warehouse-safe inventory summary: qty fisik saja, tanpa harga jual
      * dan tanpa modal. Gudang hanya boleh melihat/mengubah qty.
      *
+     * Bila $location gudang luar (admin_gudang), payload juga memuat
+     * store_available_pieces: stok TERSEDIA lokasi store (fisik store
+     * dikurangi reservasi pesanan confirmed dan hold draft di store),
+     * yaitu batas selisih yang boleh dipindahkan ke gudang luar.
+     * Dihitung dari entry store payload lokasi yang sama dengan
+     * semantik transfer admin_gudang, termasuk untuk barang yang
+     * belum ada di gudang luar itu (katalog/picker tambah barang).
+     * Hanya angka tersedia store yang dibuka, bukan rincian lokasi
+     * lain, harga, atau modal.
+     *
      * @return array<string, mixed>
      */
     public function toWarehouseInventoryArray(?StockLocation $location = null): array
@@ -173,8 +183,9 @@ class Product extends Model
         if ($location !== null) {
             // Gudang lama = lokasi store, admin_gudang = gudang luarnya:
             // angka qty yang tampil hanya qty lokasi itu.
-            $entry = collect($this->stockLocationsPayload())
-                ->firstWhere('id', (int) $location->id);
+            $payload = collect($this->stockLocationsPayload());
+            $entry = $payload->firstWhere('id', (int) $location->id);
+            $storeEntry = $payload->firstWhere('type', StockLocation::TYPE_STORE);
 
             return [
                 'id' => $this->id,
@@ -187,6 +198,7 @@ class Product extends Model
                 'temp_reserved_stock' => (int) ($entry['held_pieces'] ?? 0),
                 'available_stock' => (int) ($entry['available_pieces'] ?? 0),
                 'available_pieces' => (int) ($entry['available_pieces'] ?? 0),
+                'store_available_pieces' => (int) ($storeEntry['available_pieces'] ?? 0),
                 'unsellable_stock' => (int) $this->unsellable_stock,
                 'stock_location' => $location->toApiArray(),
                 'stock_locations' => $entry !== null ? [$entry] : [],

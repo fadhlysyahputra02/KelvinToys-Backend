@@ -334,7 +334,10 @@ class NotificationTest extends TestCase
         $items = $this->notificationsFor($this->sales, 'order.confirmed_by_admin');
         $this->assertCount(1, $items);
         $this->assertSame("/sales/pesanan/{$order->id}", $items->first()->target_path);
-        $this->assertCount(0, $this->notificationsFor($this->admin2));
+        // Admin lain menerima notifikasi checklist lokasi store,
+        // bukan notifikasi konfirmasi untuk sales.
+        $this->assertCount(0, $this->notificationsFor($this->admin2, 'order.confirmed_by_admin'));
+        $this->assertGreaterThanOrEqual(1, $this->notificationsFor($this->admin2)->count());
 
         $this->as($this->admin1Token)
             ->patchJson("/api/v1/admin/orders/{$order->id}", [
@@ -364,6 +367,17 @@ class NotificationTest extends TestCase
                 'version' => (int) $order->version,
             ])->assertOk();
             $this->finalizeOrder($order);
+            // Stok berkurang & peringatan ambang dipicu checklist lengkap.
+            $detail = $this->as($this->admin1Token)
+                ->getJson("/api/v1/checklists/{$order->id}")->assertOk();
+            foreach ($detail->json('data.checklist_detail.groups.0.items') as $item) {
+                $this->as($this->admin1Token)->patchJson(
+                    "/api/v1/checklists/{$order->id}/items/{$item['id']}",
+                    ['is_checked' => true],
+                )->assertOk();
+            }
+            $this->as($this->admin1Token)
+                ->postJson("/api/v1/checklists/{$order->id}/complete")->assertOk();
         };
 
         $sell(2, 'ntf-low-confirm-12');
@@ -402,6 +416,16 @@ class NotificationTest extends TestCase
             'version' => (int) $order3->version,
         ])->assertOk();
         $this->finalizeOrder($order3);
+        $detail3 = $this->as($this->admin1Token)
+            ->getJson("/api/v1/checklists/{$order3->id}")->assertOk();
+        foreach ($detail3->json('data.checklist_detail.groups.0.items') as $item) {
+            $this->as($this->admin1Token)->patchJson(
+                "/api/v1/checklists/{$order3->id}/items/{$item['id']}",
+                ['is_checked' => true],
+            )->assertOk();
+        }
+        $this->as($this->admin1Token)
+            ->postJson("/api/v1/checklists/{$order3->id}/complete")->assertOk();
 
         $empty = $this->notificationsFor($this->admin1, 'stock.empty');
         $this->assertCount(1, $empty);

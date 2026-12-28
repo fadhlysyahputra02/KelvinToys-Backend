@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Events\WarehouseChecklistChanged;
 use App\Models\AuditLog;
 use App\Models\Order;
 use App\Models\OrderItemStockAllocation;
@@ -11,17 +12,27 @@ use App\Models\WarehouseChecklist;
 use App\Models\WarehouseChecklistItem;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
+use Throwable;
 
 /**
  * Checklist pengambilan barang per lokasi ambil.
  *
  * Satu pesanan confirmed/finalized bisa punya beberapa checklist:
- * satu untuk lokasi store (role warehouse) dan satu untuk tiap gudang
- * luar yang kebagian alokasi (admin_gudang gudang itu). Item checklist
- * hanya berisi qty alokasi di lokasi tersebut, dengan keterangan
- * lokasi "Stock Gudang Store" / "Stock Gudang Luar {nama}". Admin
- * utama memantau semua lokasi; mutasi centang/selesai/buka lagi hanya
- * gudang lokasi terkait.
+ * satu untuk lokasi store dan satu untuk tiap gudang luar yang
+ * kebagian alokasi. Item checklist hanya berisi qty alokasi di lokasi
+ * tersebut, dengan keterangan lokasi "Stock Gudang Store" / "Stock
+ * Gudang Luar {nama}".
+ *
+ * Otorisasi: admin utama boleh checklist barang setiap sales order di
+ * SEMUA lokasi; admin_gudang hanya item alokasi gudang luar yang
+ * ditugaskan kepadanya (belum terikat = tidak bisa checklist sama
+ * sekali). Role gudang lama (warehouse) sudah dihapus.
+ *
+ * Stok fisik lokasi hanya berkurang setelah checklist lokasi itu
+ * lengkap terkonfirmasi (complete), tepat sekali dan idempoten —
+ * membuka lagi lalu menyelesaikan ulang tidak mengurangi lagi, dan
+ * finalisasi/invoice tidak mengurangi stok. Sebelum lengkap,
+ * reservasi alokasi menahan ketersediaan agar tidak oversell.
  *
  * Snapshot item diselaraskan ulang setiap checklist dibuka/diubah dari
  * alokasi pesanan terkini: revisi yang mengubah qty alokasi di lokasi
@@ -49,11 +60,10 @@ class WarehouseChecklistService
     }
 
     /**
-     * Lokasi yang boleh dilihat aktor: admin semua lokasi store-nya,
-     * warehouse lokasi store, admin_gudang gudang luarnya. Akun
-     * multi-akses warehouse+admin_gudang melihat (dan boleh
-     * memutasi) kedua lokasi itu; akses sales saja tidak memberi
-     * lokasi checklist.
+     * Lokasi yang boleh dilihat aktor: admin utama semua lokasi
+     * store-nya, admin_gudang hanya gudang luar yang ditugaskan
+     * kepadanya (belum terikat = tidak ada lokasi). Akses sales saja
+     * tidak memberi lokasi checklist.
      *
      * @return list<int>|null null = semua lokasi
      */
@@ -63,23 +73,36 @@ class WarehouseChecklistService
             return null;
         }
 
-        $locationIds = [];
-        if ($actor->isWarehouse()) {
-            $locationIds[] = (int) $this->stockLocations->ensureStoreLocation((int) $actor->store_id)->id;
-        }
         if ($actor->isAdminGudang() && $actor->stock_location_id !== null) {
-            $locationIds[] = (int) $actor->stock_location_id;
+            return [(int) $actor->stock_location_id];
         }
 
-        return array_values(array_unique($locationIds));
+        return [];
     }
 
+    /**
+     * Admin utama boleh memutasi checklist semua lokasi; admin_gudang
+     * hanya gudang luarnya sendiri.
+     */
     public function canMutateLocation(User $actor, int $locationId): bool
     {
-        $visible = $this->visibleLocationIds($actor);
+        if ($actor->isAdministrator()) {
+            return true;
+        }
 
-        return $visible !== null && in_array($locationId, $visible, true)
-            && ($actor->isWarehouse() || $actor->isAdminGudang());
+        return $actor->isAdminGudang()
+            && $actor->stock_location_id !== null
+            && (int) $actor->stock_location_id === $locationId;
+    }
+
+    /**
+     * Admin gudang yang belum ditugaskan gudang luar oleh admin utama.
+     */
+    public function isUnboundAdminGudang(User $actor): bool
+    {
+        return ! $actor->isAdministrator()
+            && $actor->isAdminGudang()
+            && $actor->stock_location_id === null;
     }
 
     /**
@@ -233,6 +256,12 @@ class WarehouseChecklistService
                 'ip_address' => $ipAddress,
                 'user_agent' => $userAgent,
             ]);
+            $this->broadcastChecklistChanged(
+                $order,
+                $checklist,
+                $isChecked ? 'item_checked' : 'item_unchecked',
+                $actor,
+            );
 
             return [
                 'checklists' => $this->ensureForOrder($order, $actor),
@@ -243,7 +272,9 @@ class WarehouseChecklistService
     }
 
     /**
-     * Tandai checklist lokasi aktor selesai. Semua item lokasi itu
+     * Tandai checklist satu lokasi selesai (admin utama: lokasi mana
+     * pun; admin_gudang: gudang luarnya). Semua item lokasi itu wajib
+     * tercentang; lokasi lain tidak ikut selesai/berkurang stoknya. Semua item lokasi itu
      * wajib tercentang; lokasi lain tidak ikut selesai.
      *
      * @return array<string, mixed>
@@ -271,14 +302,38 @@ class WarehouseChecklistService
 
             $checklist = $this->targetChecklist($order, $actor, $stockLocationId);
             if ($checklist === null) {
-                return $this->error('NOT_FOUND', 'Checklist tidak ditemukan di lokasi gudang Anda.', 404);
+                return $this->targetNotFoundError($order, $actor, $stockLocationId);
             }
 
             if ($checklist->isCompleted()) {
+                // Checklist yang sudah selesai sebelum aturan
+                // pengurangan stok berlaku (pesanan confirmed, stok
+                // belum berkurang): complete() ulang menjalankan
+                // pengurangannya tepat sekali. Bila stok sudah
+                // berkurang, ini replay idempoten murni.
+                if ($checklist->stock_deducted_at === null) {
+                    $deduction = $this->stockLocations->deductChecklistAllocations($order, $checklist, $actor);
+                    $this->auditStockDeducted($order, $checklist, $actor, $deduction, $ipAddress, $userAgent);
+                    $this->notifyLowStock($order, $deduction);
+                    $this->broadcastChecklistChanged($order, $checklist, 'stock_deducted', $actor);
+
+                    return [
+                        'checklists' => $this->ensureForOrder($order, $actor),
+                        'order' => $order,
+                        'idempotent_replay' => false,
+                        'stock_deduction' => $this->deductionSummary($deduction),
+                    ];
+                }
+
                 return [
                     'checklists' => $this->ensureForOrder($order, $actor),
                     'order' => $order,
                     'idempotent_replay' => true,
+                    'stock_deduction' => [
+                        'deducted_pieces' => 0,
+                        'already_deducted' => true,
+                        'movements' => [],
+                    ],
                 ];
             }
 
@@ -302,6 +357,12 @@ class WarehouseChecklistService
             $checklist->completed_at = now();
             $checklist->save();
 
+            // Checklist lokasi ini lengkap terkonfirmasi: stok fisik
+            // lokasi ini berkurang sekarang, tepat sekali. Lokasi
+            // lain tidak ikut berkurang sampai checklist-nya lengkap.
+            $deduction = $this->stockLocations->deductChecklistAllocations($order, $checklist, $actor);
+            $this->notifyLowStock($order, $deduction);
+
             $locationLabel = $checklist->stockLocation?->label() ?? 'Stock Gudang Store';
 
             AuditLog::query()->create([
@@ -317,10 +378,13 @@ class WarehouseChecklistService
                     'stock_location_id' => (int) $checklist->stock_location_id,
                     'location_label' => $locationLabel,
                     'total_items' => $total,
+                    'stock_deducted_pieces' => $deduction['deducted_pieces'],
+                    'stock_already_deducted' => $deduction['already_deducted'],
                 ],
                 'ip_address' => $ipAddress,
                 'user_agent' => $userAgent,
             ]);
+            $this->broadcastChecklistChanged($order, $checklist, 'completed', $actor);
 
             $dedupeSuffix = $checklist->id.':'.$checklist->completed_at->timestamp;
             $body = "Checklist {$locationLabel} pesanan {$order->order_number} untuk {$order->customer_name_snapshot} "
@@ -356,12 +420,16 @@ class WarehouseChecklistService
                 'checklists' => $this->ensureForOrder($order, $actor),
                 'order' => $order,
                 'idempotent_replay' => false,
+                'stock_deduction' => $this->deductionSummary($deduction),
             ];
         }, 3);
     }
 
     /**
-     * Buka lagi checklist lokasi aktor yang sudah selesai.
+     * Buka lagi checklist lokasi yang sudah selesai. Admin utama
+     * semua lokasi, admin_gudang hanya gudang luarnya. Stok yang
+     * sudah berkurang TIDAK kembali saat dibuka lagi; menyelesaikan
+     * ulang tidak mengurangi lagi (idempoten).
      *
      * @return array<string, mixed>
      */
@@ -388,7 +456,7 @@ class WarehouseChecklistService
 
             $checklist = $this->targetChecklist($order, $actor, $stockLocationId);
             if ($checklist === null) {
-                return $this->error('NOT_FOUND', 'Checklist tidak ditemukan di lokasi gudang Anda.', 404);
+                return $this->targetNotFoundError($order, $actor, $stockLocationId);
             }
 
             if (! $checklist->isCompleted()) {
@@ -420,10 +488,12 @@ class WarehouseChecklistService
                     'location_label' => $checklist->stockLocation?->label(),
                     'previous_completed_by' => $previousCompletedBy,
                     'previous_completed_at' => $previousCompletedAt,
+                    'stock_deducted_at' => $checklist->stock_deducted_at?->toIso8601String(),
                 ],
                 'ip_address' => $ipAddress,
                 'user_agent' => $userAgent,
             ]);
+            $this->broadcastChecklistChanged($order, $checklist, 'reopened', $actor);
 
             $this->notifications->notifyAdmins(
                 storeId: (int) $order->store_id,
@@ -453,9 +523,9 @@ class WarehouseChecklistService
      * @param  Collection<int, WarehouseChecklist>  $checklists
      * @return array<string, mixed>
      */
-    public function summaryArray(Order $order, Collection $checklists): array
+    public function summaryArray(Order $order, Collection $checklists, ?User $actor = null): array
     {
-        $groups = $checklists->map(fn (WarehouseChecklist $c): array => $this->groupSummary($c))->all();
+        $groups = $checklists->map(fn (WarehouseChecklist $c): array => $this->groupSummary($c, $actor))->all();
         $total = (int) collect($groups)->sum('total_items');
         $checked = (int) collect($groups)->sum('checked_items');
         $allCompleted = $groups !== []
@@ -486,6 +556,9 @@ class WarehouseChecklistService
                 'completed_at' => $allCompleted
                     ? collect($groups)->max('completed_at')
                     : null,
+                'stock_deducted' => $groups !== []
+                    && collect($groups)->every(fn (array $g): bool => $g['stock_deducted']),
+                'stock_deducted_at' => collect($groups)->max('stock_deducted_at'),
             ],
             'checklists' => $groups,
             'created_at' => $order->created_at?->toIso8601String(),
@@ -501,13 +574,13 @@ class WarehouseChecklistService
      * @param  Collection<int, WarehouseChecklist>  $checklists
      * @return array<string, mixed>
      */
-    public function detailArray(Order $order, Collection $checklists): array
+    public function detailArray(Order $order, Collection $checklists, ?User $actor = null): array
     {
         $order->loadMissing(['owner', 'sale:id,order_id,sale_number']);
 
-        $summary = $this->summaryArray($order, $checklists);
-        $summary['groups'] = $checklists->map(function (WarehouseChecklist $checklist): array {
-            $checklist->loadMissing(['items.checker', 'completer', 'stockLocation']);
+        $summary = $this->summaryArray($order, $checklists, $actor);
+        $summary['groups'] = $checklists->map(function (WarehouseChecklist $checklist) use ($actor): array {
+            $checklist->loadMissing(['items.checker', 'completer', 'deductor', 'stockLocation']);
             $location = $checklist->stockLocation;
 
             return [
@@ -517,7 +590,7 @@ class WarehouseChecklistService
                     'type' => $location?->type,
                     'label' => $location?->label(),
                 ],
-                'checklist' => $this->groupSummary($checklist),
+                'checklist' => $this->groupSummary($checklist, $actor),
                 'items' => $checklist->items
                     ->map(fn (WarehouseChecklistItem $item): array => $item->toApiArray())
                     ->all(),
@@ -534,9 +607,9 @@ class WarehouseChecklistService
     /**
      * @return array<string, mixed>
      */
-    private function groupSummary(WarehouseChecklist $checklist): array
+    private function groupSummary(WarehouseChecklist $checklist, ?User $actor = null): array
     {
-        $checklist->loadMissing(['items', 'completer', 'stockLocation']);
+        $checklist->loadMissing(['items', 'completer', 'deductor', 'stockLocation']);
         $location = $checklist->stockLocation;
 
         return [
@@ -556,6 +629,19 @@ class WarehouseChecklistService
                 'username' => $checklist->completer->username,
             ] : ($checklist->completed_by !== null ? ['id' => (int) $checklist->completed_by] : null),
             'completed_at' => $checklist->completed_at?->toIso8601String(),
+            // Stok lokasi ini sudah berkurang (tepat sekali) atau
+            // belum; sebelum lengkap stok fisik belum berkurang.
+            'stock_deducted' => $checklist->isStockDeducted(),
+            'stock_deducted_at' => $checklist->stock_deducted_at?->toIso8601String(),
+            'stock_deducted_by' => $checklist->relationLoaded('deductor') && $checklist->deductor ? [
+                'id' => (int) $checklist->deductor->id,
+                'name' => $checklist->deductor->name,
+                'username' => $checklist->deductor->username,
+            ] : ($checklist->stock_deducted_by !== null ? ['id' => (int) $checklist->stock_deducted_by] : null),
+            // Aktor peminta boleh mencentang/menyelesaikan grup ini:
+            // admin utama semua lokasi, admin_gudang hanya gudangnya.
+            'can_mutate' => $actor !== null
+                && $this->canMutateLocation($actor, (int) $checklist->stock_location_id),
         ];
     }
 
@@ -571,14 +657,162 @@ class WarehouseChecklistService
             return $checklists->firstWhere('stock_location_id', $stockLocationId);
         }
 
-        // Tanpa lokasi eksplisit: checklist lokasi aktor sendiri
-        // (warehouse = store, admin_gudang = gudang luarnya).
+        if ($actor->isAdministrator()) {
+            // Tanpa lokasi eksplisit admin utama hanya bisa menarget
+            // checklist tunggal; banyak lokasi wajib menyebut
+            // stock_location_id agar tidak salah lokasi.
+            return $checklists->count() === 1 ? $checklists->first() : null;
+        }
+
+        // Admin_gudang: checklist gudang luarnya sendiri.
         $visible = $this->visibleLocationIds($actor);
         if ($visible === null || count($visible) !== 1) {
             return null;
         }
 
         return $checklists->firstWhere('stock_location_id', $visible[0]);
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function targetNotFoundError(Order $order, User $actor, ?int $stockLocationId): array
+    {
+        if ($actor->isAdministrator() && $stockLocationId === null) {
+            $count = $this->ensureForOrder($order, $actor)->count();
+            if ($count > 1) {
+                return $this->error(
+                    'CHECKLIST_LOCATION_REQUIRED',
+                    'Pesanan ini punya checklist di lebih dari satu lokasi. Sebutkan stock_location_id lokasi yang dimaksud.',
+                    422,
+                    ['checklist_locations' => $count],
+                );
+            }
+        }
+
+        return $this->error('NOT_FOUND', 'Checklist tidak ditemukan di lokasi gudang Anda.', 404);
+    }
+
+    /**
+     * @param  array<string, mixed>  $deduction
+     * @return array<string, mixed>
+     */
+    private function deductionSummary(array $deduction): array
+    {
+        return [
+            'deducted_pieces' => (int) $deduction['deducted_pieces'],
+            'already_deducted' => (bool) $deduction['already_deducted'],
+            'movements' => $deduction['movements'],
+        ];
+    }
+
+    /**
+     * @param  array<string, mixed>  $deduction
+     */
+    private function auditStockDeducted(
+        Order $order,
+        WarehouseChecklist $checklist,
+        User $actor,
+        array $deduction,
+        ?string $ipAddress,
+        ?string $userAgent,
+    ): void {
+        AuditLog::query()->create([
+            'store_id' => $order->store_id,
+            'actor_id' => $actor->id,
+            'target_type' => 'warehouse_checklist',
+            'entity_id' => $checklist->id,
+            'action' => 'warehouse_checklist.stock_deducted',
+            'changes' => [
+                'order_id' => (int) $order->id,
+                'order_number' => $order->order_number,
+                'stock_location_id' => (int) $checklist->stock_location_id,
+                'stock_deducted_pieces' => $deduction['deducted_pieces'],
+            ],
+            'ip_address' => $ipAddress,
+            'user_agent' => $userAgent,
+        ]);
+    }
+
+    /**
+     * Peringatan stok menipis/habis kini dipicu pengurangan checklist
+     * (bukan finalisasi), hanya pada transisi melewati ambang.
+     *
+     * @param  array<string, mixed>  $deduction
+     */
+    private function notifyLowStock(Order $order, array $deduction): void
+    {
+        foreach ($deduction['stock_transitions'] ?? [] as $transition) {
+            $product = $transition['product'];
+            $before = (int) $transition['before'];
+            $after = (int) $transition['after'];
+            $threshold = AppNotificationService::LOW_STOCK_THRESHOLD;
+
+            if ($before > 0 && $after <= 0) {
+                $type = 'stock.empty';
+                $title = 'Stok barang habis';
+                $body = "Stok {$product->name} ({$product->item_code}) habis setelah checklist pesanan {$order->order_number} lengkap.";
+            } elseif ($before > $threshold && $after <= $threshold) {
+                $type = 'stock.low';
+                $title = 'Stok barang menipis';
+                $body = "Stok {$product->name} ({$product->item_code}) tersisa {$after} pcs "
+                    ."setelah checklist pesanan {$order->order_number} lengkap.";
+            } else {
+                continue;
+            }
+
+            $this->notifications->notifyAdmins(
+                storeId: (int) $order->store_id,
+                exceptUserId: null,
+                type: $type,
+                title: $title,
+                body: $body,
+                targetType: 'product',
+                targetId: (int) $product->id,
+                targetPath: "/admin/barang/{$product->id}",
+                dedupeKey: "stock:{$product->id}:{$type}:checklist:{$order->id}:{$after}",
+            );
+        }
+    }
+
+    /**
+     * Broadcast ringkasan grup lokasi yang sama dengan payload API
+     * admin utama setelah commit, agar tampilan admin utama dan
+     * admin_gudang tersinkron realtime. Kegagalan transport tidak
+     * menggagalkan transaksi.
+     */
+    private function broadcastChecklistChanged(
+        Order $order,
+        WarehouseChecklist $checklist,
+        string $action,
+        User $actor,
+    ): void {
+        $checklist->loadMissing(['items', 'completer', 'deductor', 'stockLocation']);
+        $group = $this->groupSummary($checklist);
+        // can_mutate bergantung penerima broadcast; jangan kirim
+        // nilai menyesatkan, frontend menghitung dari role/lokasinya.
+        unset($group['can_mutate']);
+        $storeId = (int) $order->store_id;
+        $orderId = (int) $order->id;
+        $orderNumber = (string) $order->order_number;
+        $actorId = (int) $actor->id;
+        $serverTime = now()->toIso8601String();
+
+        DB::afterCommit(static function () use ($storeId, $orderId, $orderNumber, $action, $group, $actorId, $serverTime): void {
+            try {
+                event(new WarehouseChecklistChanged(
+                    storeId: $storeId,
+                    orderId: $orderId,
+                    orderNumber: $orderNumber,
+                    action: $action,
+                    checklistGroup: $group,
+                    actorId: $actorId,
+                    serverTime: $serverTime,
+                ));
+            } catch (Throwable $e) {
+                report($e);
+            }
+        });
     }
 
     /**
@@ -767,6 +1001,17 @@ class WarehouseChecklistService
             }
         }
 
+        if ($changed && $checklist->stock_deducted_at !== null) {
+            // Isi checklist berubah (revisi alokasi): alokasi baru
+            // belum terkurangi, penanda pengurangan direset agar
+            // complete() berikutnya mengurangi alokasi baru tepat
+            // sekali. Bagian lama yang terkurangi sudah di-restock
+            // saat revisi melepas alokasi lama.
+            $checklist->stock_deducted_at = null;
+            $checklist->stock_deducted_by = null;
+            $checklist->save();
+        }
+
         if ($changed && $checklist->isCompleted()) {
             $previousCompletedBy = $checklist->completed_by;
             $previousCompletedAt = $checklist->completed_at?->toIso8601String();
@@ -813,7 +1058,7 @@ class WarehouseChecklistService
 
     private function loadDetail(WarehouseChecklist $checklist): WarehouseChecklist
     {
-        return $checklist->load(['items.checker', 'completer', 'stockLocation']);
+        return $checklist->load(['items.checker', 'completer', 'deductor', 'stockLocation']);
     }
 
     /**

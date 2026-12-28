@@ -57,8 +57,8 @@ class UserFactory extends Factory
     }
 
     /**
-     * Akun karyawan multi-akses, mis. ['sales', 'warehouse'] atau
-     * ['sales', 'admin_gudang'] dengan gudang luarnya.
+     * Akun karyawan multi-akses, mis. ['sales', 'admin_gudang']
+     * dengan gudang luarnya.
      *
      * @param  list<string>  $accesses
      */
@@ -87,13 +87,6 @@ class UserFactory extends Factory
     {
         return $this->state(fn (array $attributes) => [
             'role' => User::ROLE_SALES,
-        ]);
-    }
-
-    public function warehouse(): static
-    {
-        return $this->state(fn (array $attributes) => [
-            'role' => User::ROLE_WAREHOUSE,
         ]);
     }
 

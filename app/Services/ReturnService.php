@@ -708,39 +708,36 @@ class ReturnService
 
                     if ($sellable > 0) {
                         $sellableBefore = (int) $product->sellable_stock;
-                        $sellableAfter = $sellableBefore + $sellable;
 
-                        // Stok sellable kembali ke lokasi asal alokasi
-                        // penjualan (store/gudang luar), bukan asal
-                        // masuk lokasi store. Restock lokasi WAJIB sebelum
-                        // agregat sellable_stock dinaikkan: rekonsiliasi
-                        // ensureProductRows menyerap selisih agregat vs
-                        // rincian lokasi ke lokasi store, jadi urutan
-                        // terbalik menghitung qty retur dua kali.
+                        // Retur sellable ditangani terhadap alokasi
+                        // asal: bagian yang stoknya sudah berkurang
+                        // lewat checklist lengkap kembali ke stok fisik
+                        // lokasi asal; bagian yang checklist-nya belum
+                        // lengkap menjadi return offset (reservasi
+                        // dilepas, stok fisik tidak ditambah, checklist
+                        // kelak tidak mengurangi bagian itu) agar stok
+                        // tidak menggelembung/dobel. Log per lokasi
+                        // ditulis StockLocationService. Restock lokasi
+                        // WAJIB sebelum agregat diubah (rekonsiliasi
+                        // ensureProductRows).
                         $saleItem = SaleItem::query()->find($returnItem->sale_item_id);
-                        $this->stockLocations->restockReturnedToOrigin(
+                        $restock = $this->stockLocations->restockReturnedToOrigin(
                             $product,
                             $saleItem?->order_item_id !== null ? (int) $saleItem->order_item_id : null,
                             $sellable,
+                            $actor,
+                            (int) $inspection->id,
+                            $inspection->notes,
+                            $sellableBefore,
                         );
 
-                        $product->sellable_stock = $sellableAfter;
-
-                        StockMovement::query()->create([
-                            'product_id' => $product->id,
-                            'item_code_snapshot' => $product->item_code,
-                            'product_name_snapshot' => $product->name,
-                            'stock_bucket' => StockMovement::BUCKET_SELLABLE,
-                            'movement_type' => 'return_inspection_sellable',
-                            'quantity_delta' => $sellable,
-                            'balance_before' => $sellableBefore,
-                            'balance_after' => $sellableAfter,
-                            'reference_type' => 'sales_return_inspection',
-                            'reference_id' => $inspection->id,
-                            'pair_group_id' => $pairGroupId,
-                            'actor_id' => $actor->id,
-                            'notes' => $inspection->notes,
-                        ]);
+                        $product->sellable_stock = $sellableBefore + (int) $restock['restocked_pieces'];
+                        if ((int) $restock['offset_pieces'] > 0) {
+                            $product->reserved_stock = max(
+                                0,
+                                (int) $product->reserved_stock - (int) $restock['offset_pieces']
+                            );
+                        }
                     }
 
                     if ($unsellable > 0) {

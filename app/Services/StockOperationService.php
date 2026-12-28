@@ -236,6 +236,11 @@ class StockOperationService
                     'posted_at' => $now,
                 ]);
 
+                $locationRowsBefore = $this->stockLocations->ensureProductRows($product);
+                $locationRowBefore = $locationRowsBefore->get((int) $location->id);
+                $locationBalanceBefore = $locationRowBefore !== null ? (int) $locationRowBefore->quantity_pieces : 0;
+                $locationReservedBefore = $locationRowBefore !== null ? (int) $locationRowBefore->reserved_pieces : 0;
+
                 if ($operationType === StockOperation::TYPE_MARK_UNSELLABLE) {
                     $this->stockLocations->decreaseAvailableQuantity($product, $totalPieces, $stockLocationId);
                 } elseif ($operationType === StockOperation::TYPE_RESTORE_SELLABLE) {
@@ -265,6 +270,8 @@ class StockOperationService
                     StockMovement::query()->create([
                         'product_id' => $product->id,
                         'stock_location_id' => $location->id,
+                        'from_stock_location_id' => $sellableAfter < $sellableBefore ? $location->id : null,
+                        'to_stock_location_id' => $sellableAfter > $sellableBefore ? $location->id : null,
                         'item_code_snapshot' => $product->item_code,
                         'product_name_snapshot' => $product->name,
                         'stock_bucket' => StockMovement::BUCKET_SELLABLE,
@@ -272,6 +279,10 @@ class StockOperationService
                         'quantity_delta' => $sellableAfter - $sellableBefore,
                         'balance_before' => $sellableBefore,
                         'balance_after' => $sellableAfter,
+                        'location_balance_before' => $locationBalanceBefore,
+                        'location_balance_after' => $locationBalanceBefore + ($sellableAfter - $sellableBefore),
+                        'reserved_before' => $locationReservedBefore,
+                        'reserved_after' => $locationReservedBefore,
                         'reference_type' => 'stock_operation',
                         'reference_id' => $operation->id,
                         'pair_group_id' => $pairGroupId,
@@ -284,6 +295,8 @@ class StockOperationService
                     StockMovement::query()->create([
                         'product_id' => $product->id,
                         'stock_location_id' => $location->id,
+                        'from_stock_location_id' => $unsellableAfter < $unsellableBefore ? $location->id : null,
+                        'to_stock_location_id' => $unsellableAfter > $unsellableBefore ? $location->id : null,
                         'item_code_snapshot' => $product->item_code,
                         'product_name_snapshot' => $product->name,
                         'stock_bucket' => StockMovement::BUCKET_UNSELLABLE,
@@ -291,6 +304,10 @@ class StockOperationService
                         'quantity_delta' => $unsellableAfter - $unsellableBefore,
                         'balance_before' => $unsellableBefore,
                         'balance_after' => $unsellableAfter,
+                        'location_balance_before' => $unsellableBefore,
+                        'location_balance_after' => $unsellableAfter,
+                        'reserved_before' => $locationReservedBefore,
+                        'reserved_after' => $locationReservedBefore,
                         'reference_type' => 'stock_operation',
                         'reference_id' => $operation->id,
                         'pair_group_id' => $pairGroupId,
@@ -556,6 +573,8 @@ class StockOperationService
                     StockMovement::query()->create([
                         'product_id' => $product->id,
                         'stock_location_id' => $location?->id,
+                        'from_stock_location_id' => $delta < 0 ? $location?->id : null,
+                        'to_stock_location_id' => $delta > 0 ? $location?->id : null,
                         'item_code_snapshot' => $product->item_code,
                         'product_name_snapshot' => $product->name,
                         'stock_bucket' => $stockBucket,
@@ -563,6 +582,10 @@ class StockOperationService
                         'quantity_delta' => $delta,
                         'balance_before' => $aggregateBalanceBefore,
                         'balance_after' => $aggregateBalanceAfter,
+                        'location_balance_before' => $currentBucketBalance,
+                        'location_balance_after' => $countedPhysicalQty,
+                        'reserved_before' => $locationEntry !== null ? (int) $locationEntry['reserved_pieces'] : (int) $product->reserved_stock,
+                        'reserved_after' => $locationEntry !== null ? (int) $locationEntry['reserved_pieces'] : (int) $product->reserved_stock,
                         'reference_type' => 'stock_operation',
                         'reference_id' => $operation->id,
                         'actor_id' => $actor->id,

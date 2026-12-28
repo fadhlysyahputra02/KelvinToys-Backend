@@ -131,10 +131,37 @@ DELETE /admin-gudang/products/{productId}
   `held_pieces`, `available_pieces`, `in_stock_location`, plus field
   qty lama `sellable_stock`/`available_stock` yang kini berarti qty
   lokasi tersebut. Tanpa harga/modal.
+- Setiap item juga memuat `store_available_pieces`: stok tersedia
+  store (fisik store − reservasi pesanan confirmed − hold draft di
+  store), yaitu batas selisih yang boleh dipindahkan ke gudang
+  luar. Field ini ada di daftar katalog/picker (tanpa `has_stock`,
+  termasuk barang yang belum ada di gudang luar — untuk dialog
+  Tambah Barang), daftar `has_stock=1`, detail
+  `GET /admin-gudang/products/{id}`, dan `data.product` response
+  POST/PATCH (nilai sesudah pindahan). Dialog pindahan menampilkan
+  stok store tersedia dari field ini dan perkiraan sisa =
+  `store_available_pieces` − selisih qty yang diminta; jangan
+  menghitung dari qty gudang luar atau total agregat. Rincian
+  lokasi lain tetap tidak dibuka (`stock_locations` hanya entry
+  gudang luar sendiri).
 - POST menambahkan barang katalog yang belum ada di gudang itu
   (422 `PRODUCT_ALREADY_IN_STOCK_LOCATION` bila sudah ada; pakai
   PATCH). PATCH mengeset qty absolut. DELETE membuang baris stok
-  lokasi itu. Total agregat produk ikut bergeser sebesar selisihnya.
+  lokasi itu.
+- **Semantiknya pindahan dari store, bukan stok baru:** POST qty N
+  dan PATCH naik mengambil selisih dari stok tersedia store (fisik
+  − reservasi − hold; store 300 + tambah 5 → store 295, gudang luar
+  +5, total tetap 300). Selisih melebihi tersedia store ditolak
+  422 `INSUFFICIENT_AVAILABLE_STOCK` (detail
+  `available_pieces`/`requested_pieces`/dll.) — tampilkan pesan
+  bahwa stok store tidak cukup, jangan tawarkan tambah stok baru.
+  PATCH turun mengembalikan selisih ke store; DELETE mengembalikan
+  seluruh qty ke store. Response POST/PATCH menyertakan
+  `quantity_before/after`, `store_quantity_before/after`,
+  `transfer_id`; DELETE menyertakan
+  `returned_to_store_quantity_pieces` + `store_quantity_before/after`
+  + `transfer_id`. Riwayatnya muncul sebagai
+  `transfer_out`/`transfer_in` ber-referensi `stock_transfer`.
 - Qty tidak boleh di bawah reservasi + hold aktif di lokasi itu
   (422 `STOCK_LOCATION_QTY_BELOW_BOOKED`). Field harga/nama/kode
   ditolak 422 (prohibited).
@@ -251,3 +278,38 @@ barang meski masih ada stok dan riwayat transaksi:
   `error.message` apa adanya ke admin).
 - Retur baru untuk barang yang sudah di-hard-delete ditolak 422
   `PRODUCT_DELETED`; riwayat penjualannya tetap bisa dilihat.
+
+## Role gudang lama dihapus, checklist deduction, transfer, riwayat
+
+- Role tinggal `administrator`/`admin_gudang`/`sales`; checklist
+  akses karyawan hanya Sales + Admin Gudang. Endpoint
+  `/admin/warehouse-users/*` dan `/warehouse/products/*` → `410
+  ROLE_WAREHOUSE_REMOVED`. Akun gudang lama hasil migrasi menjadi
+  `admin_gudang` (gudang luar aktif pertama) atau belum terikat
+  (`admin_gudang_unbound: true`, `403
+  ADMIN_GUDANG_LOCATION_REQUIRED`) sampai admin utama menugaskan
+  lewat `PATCH /admin/employees/{id}` `{stock_location_id}`.
+- Checklist kanonis `/checklists/...` (alias
+  `/warehouse/checklists/...` tetap jalan): admin utama semua
+  lokasi, admin_gudang hanya gudangnya. Complete/reopen admin
+  multi-lokasi wajib `stock_location_id` (`422
+  CHECKLIST_LOCATION_REQUIRED`). Grup: `can_mutate`,
+  `stock_deducted(_at/_by)`; complete mengembalikan
+  `data.stock_deduction{deducted_pieces, already_deducted,
+  movements[]}`.
+- Stok fisik per lokasi hanya berkurang setelah checklist lokasi
+  itu lengkap, tepat sekali; sebelum itu reservasi menahan
+  ketersediaan (payload: `physical_pieces` vs `available_pieces`).
+  Finalize tidak mengurangi stok. Cancel/revisi sebelum lengkap
+  melepas reservasi; sesudah lengkap restock. Retur sellable
+  sebelum checklist = return offset (fisik tidak menggelembung).
+- Realtime: `warehouse_checklist.changed` di
+  `private-store.{storeId}.checklists.updates` dan
+  `private-store.{storeId}.checklists.order.{orderId}`; payload
+  ringkasan grup lokasi tanpa `can_mutate`.
+- Transfer admin utama: `GET/POST /admin/inventory/transfers`
+  (`product_id`, `to_stock_location_id`, `quantity_pieces`,
+  `reason`, `idempotency_key?`).
+- Riwayat: `GET /admin/inventory/movements` (admin, filter
+  lokasi/item/tipe/referensi/tanggal) dan
+  `GET /admin-gudang/stock-movements` (hanya gudang terikat).

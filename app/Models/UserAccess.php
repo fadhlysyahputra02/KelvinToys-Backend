@@ -9,7 +9,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
  * Satu akses lapangan milik akun karyawan (pivot user_accesses).
  *
  * Nilai `access` sama dengan konstanta role karyawan di User:
- * sales, warehouse, admin_gudang. Administrator tidak pernah punya
+ * sales, admin_gudang. Administrator tidak pernah punya
  * baris di tabel ini.
  */
 class UserAccess extends Model

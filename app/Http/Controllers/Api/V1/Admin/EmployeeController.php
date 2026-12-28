@@ -18,14 +18,15 @@ use Illuminate\Validation\Rule;
 
 /**
  * Pengelolaan akun karyawan multi-akses oleh admin utama toko yang
- * sama. Satu akun boleh memegang akses sales, warehouse (gudang
- * lama), dan/atau admin_gudang (gudang luar) sekaligus; payload user
+ * sama. Satu akun boleh memegang akses sales dan/atau admin_gudang
+ * (gudang luar) sekaligus; payload user
  * menyertakan `accesses` (daftar lengkap) dan `role` (role utama,
  * kompatibilitas aplikasi lama).
  *
  * Aturan:
  * - `accesses` wajib minimal satu, hanya subset
- *   [sales, warehouse, admin_gudang]; administrator tidak bisa
+ *   [sales, admin_gudang] (role gudang lama warehouse sudah dihapus
+ *   dan ditolak validasi); administrator tidak bisa
  *   dibuat/diubah lewat endpoint ini dan tidak pernah muncul di
  *   daftar karyawan.
  * - Akses admin_gudang wajib `stock_location_id` gudang luar aktif
@@ -38,13 +39,15 @@ use Illuminate\Validation\Rule;
  *   sesi login satu perangkatnya tetap jalan. Frontend perlu
  *   memuat ulang GET /auth/me agar menu mengikuti akses terbaru.
  * - Menonaktifkan, reset password, dan hapus mencabut seluruh sesi
- *   (pola akun sales/gudang lama). Hapus akun berriwayat hanya
+ *   (pola akun sales lama). Hapus akun berriwayat hanya
  *   menonaktifkan agar histori tetap utuh; tanpa riwayat dihapus
  *   permanen.
  *
- * Endpoint akun lama (admin/sales, admin/warehouse-users) tetap
- * jalan untuk akun satu akses dan kini juga mengenali akun
- * multi-akses yang memegang akses terkait.
+ * Endpoint akun sales lama (admin/sales) tetap jalan untuk akun
+ * satu akses sales; endpoint gudang lama (admin/warehouse-users)
+ * ditolak 410 ROLE_WAREHOUSE_REMOVED. Akun admin_gudang hasil
+ * konversi gudang lama yang belum terikat ditugaskan di sini dengan
+ * PATCH stock_location_id gudang luar aktif.
  */
 class EmployeeController extends Controller
 {
