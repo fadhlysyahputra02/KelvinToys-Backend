@@ -7,6 +7,7 @@ use App\Models\StockTransfer;
 use App\Models\User;
 use App\Services\StockTransferService;
 use App\Support\ApiResponse;
+use App\Support\BusinessDateFilter;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
@@ -41,12 +42,9 @@ class StockTransferController extends Controller
         if (! empty($validated['to_stock_location_id'])) {
             $query->where('to_stock_location_id', (int) $validated['to_stock_location_id']);
         }
-        if (! empty($validated['date_from'])) {
-            $query->whereDate('created_at', '>=', $validated['date_from']);
-        }
-        if (! empty($validated['date_to'])) {
-            $query->whereDate('created_at', '<=', $validated['date_to']);
-        }
+        // Tanggal bisnis Asia/Jakarta -> rentang UTC, bukan whereDate()
+        // yang bergantung zona sesi database (lihat BusinessDateFilter).
+        BusinessDateFilter::apply($query, 'created_at', $validated['date_from'] ?? null, $validated['date_to'] ?? null);
 
         $paginator = $query->paginate((int) ($validated['per_page'] ?? 25));
 

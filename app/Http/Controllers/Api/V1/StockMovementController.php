@@ -7,6 +7,7 @@ use App\Models\StockMovement;
 use App\Models\User;
 use App\Services\StockMovementHistoryService;
 use App\Support\ApiResponse;
+use App\Support\BusinessDateFilter;
 use Illuminate\Database\Query\Builder as QueryBuilder;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -138,12 +139,9 @@ class StockMovementController extends Controller
         if (! empty($validated['reference_id'])) {
             $query->where('reference_id', (int) $validated['reference_id']);
         }
-        if (! empty($validated['date_from'])) {
-            $query->whereDate('created_at', '>=', $validated['date_from']);
-        }
-        if (! empty($validated['date_to'])) {
-            $query->whereDate('created_at', '<=', $validated['date_to']);
-        }
+        // Tanggal bisnis Asia/Jakarta -> rentang UTC, bukan whereDate()
+        // yang bergantung zona sesi database (lihat BusinessDateFilter).
+        BusinessDateFilter::apply($query, 'created_at', $validated['date_from'] ?? null, $validated['date_to'] ?? null);
 
         $paginator = $query->paginate($perPage);
 

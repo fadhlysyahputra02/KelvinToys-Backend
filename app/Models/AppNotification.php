@@ -41,10 +41,18 @@ class AppNotification extends Model
     /**
      * Payload item notifikasi untuk API dan broadcast (kontrak frontend).
      *
+     * `created_at`/`read_at` diserialisasi eksplisit Asia/Jakarta
+     * (offset +07:00), mis. `2026-12-29T13:36:00+07:00`, agar tidak
+     * ambigu: instant tersimpan UTC (sesi database dipin +00:00,
+     * lihat config/database.php) dan frontend cukup menghormati
+     * offset-nya tanpa menebak zona dari label +00:00/Z.
+     *
      * @return array<string, mixed>
      */
     public function toApiArray(): array
     {
+        $tz = (string) config('invoice.display_timezone', 'Asia/Jakarta');
+
         return [
             'id' => (int) $this->id,
             'type' => $this->type,
@@ -53,8 +61,8 @@ class AppNotification extends Model
             'target_type' => $this->target_type,
             'target_id' => $this->target_id !== null ? (int) $this->target_id : null,
             'target_path' => $this->target_path,
-            'read_at' => $this->read_at?->toIso8601String(),
-            'created_at' => $this->created_at?->toIso8601String(),
+            'read_at' => $this->read_at?->copy()->setTimezone($tz)->toIso8601String(),
+            'created_at' => $this->created_at?->copy()->setTimezone($tz)->toIso8601String(),
         ];
     }
 }

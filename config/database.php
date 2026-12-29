@@ -58,6 +58,11 @@ return [
             'prefix' => '',
             'prefix_indexes' => true,
             'strict' => true,
+            // Zona sesi dipin UTC: kolom TIMESTAMP dibaca/ditulis sebagai
+            // instant UTC sejati (sesuai config/app.php 'timezone' => 'UTC'),
+            // tidak mengikuti timezone server MySQL (mis. Asia/Jakarta) yang
+            // membuat Eloquent menerima jam dinding Jakarta berlabel +00:00.
+            'timezone' => '+00:00',
             'engine' => null,
             'options' => extension_loaded('pdo_mysql') ? array_filter([
                 Mysql::ATTR_SSL_CA => env('MYSQL_ATTR_SSL_CA'),
@@ -78,6 +83,11 @@ return [
             'prefix' => '',
             'prefix_indexes' => true,
             'strict' => true,
+            // Zona sesi dipin UTC: kolom TIMESTAMP dibaca/ditulis sebagai
+            // instant UTC sejati (sesuai config/app.php 'timezone' => 'UTC'),
+            // tidak mengikuti timezone server MySQL (mis. Asia/Jakarta) yang
+            // membuat Eloquent menerima jam dinding Jakarta berlabel +00:00.
+            'timezone' => '+00:00',
             'engine' => null,
             'options' => extension_loaded('pdo_mysql') ? array_filter([
                 Mysql::ATTR_SSL_CA => env('MYSQL_ATTR_SSL_CA'),

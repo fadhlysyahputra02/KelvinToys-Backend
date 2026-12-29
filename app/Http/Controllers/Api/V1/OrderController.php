@@ -8,6 +8,7 @@ use App\Models\OrderItem;
 use App\Models\User;
 use App\Services\OrderService;
 use App\Support\ApiResponse;
+use App\Support\BusinessDateFilter;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Validation\Rule;
@@ -62,13 +63,9 @@ class OrderController extends Controller
             });
         }
 
-        if (! empty($validated['date_from'])) {
-            $query->whereDate('created_at', '>=', $validated['date_from']);
-        }
-
-        if (! empty($validated['date_to'])) {
-            $query->whereDate('created_at', '<=', $validated['date_to']);
-        }
+        // Tanggal bisnis Asia/Jakarta -> rentang UTC, bukan whereDate()
+        // yang bergantung zona sesi database (lihat BusinessDateFilter).
+        BusinessDateFilter::apply($query, 'created_at', $validated['date_from'] ?? null, $validated['date_to'] ?? null);
 
         $paginator = $query->paginate($perPage);
 
