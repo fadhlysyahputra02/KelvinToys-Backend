@@ -108,6 +108,20 @@ Manifest update in-app Android, disusun dari konfigurasi `APP_UPDATE_*` di `.env
   ```
 - **Respons (`200 OK`)** bila terkonfigurasi: `update_available: true`, `latest_version_code` (integer), `latest_version_name`, `min_supported_version_code` (integer; versi di bawahnya wajib update, `0` berarti tanpa batas minimum), `mandatory` (boolean), `release_notes`, `published_at` (ISO 8601), dan `downloads` per ABI (`armeabi-v7a`, `arm64-v8a`, `universal`) berisi `url`, `sha256`, dan `size_bytes`. Hanya entri ber-URL HTTPS dengan `sha256` hex 64 karakter dan `size_bytes` integer `>= 0` yang diterbitkan; entri tidak valid dan ABI tidak dikenal dibuang. Bila tidak ada unduhan valid, respons kembali ke bentuk `update_available: false` di atas.
 
+### `GET /api/v1/realtime-config`
+Konfigurasi realtime (Reverb) untuk klien yang sudah login. Klien mengambil `reverb_app_key` dari endpoint ini alih-alih menanamnya di build, supaya pindah server atau ganti key di `.env` server langsung diikuti klien tanpa build ulang. Nilai diambil dari konfigurasi server saat ini (`broadcasting.connections.reverb.key`, fallback `reverb.apps.apps.0.key`). Hanya app key (kunci publik klien WebSocket) yang dikembalikan; `REVERB_APP_SECRET` tidak pernah dikirim.
+- **Auth:** Wajib login (`auth:sanctum` + `auth.session_valid`), semua role. Tamu menerima `401`.
+- **Respons (`200 OK`):**
+  ```json
+  {
+    "success": true,
+    "data": {
+      "reverb_app_key": "app-key-reverb-server-saat-ini"
+    }
+  }
+  ```
+  Bila key belum dikonfigurasi di server, `reverb_app_key` bernilai `null` (bukan error); klien melewatkan koneksi realtime.
+
 ### `GET /sanctum/csrf-cookie`
 Menginisialisasi cookie sesi dan `XSRF-TOKEN` untuk klien Web sebelum melakukan `POST /api/v1/auth/web/login` atau `POST /api/v1/auth/logout`.
 - **Auth:** Publik (Web).

@@ -28,6 +28,7 @@ use App\Http\Controllers\Api\V1\NotificationController;
 use App\Http\Controllers\Api\V1\OrderController;
 use App\Http\Controllers\Api\V1\ProductBookingController;
 use App\Http\Controllers\Api\V1\ProductController;
+use App\Http\Controllers\Api\V1\RealtimeConfigController;
 use App\Http\Controllers\Api\V1\RecoveryController;
 use App\Http\Controllers\Api\V1\ReturnController;
 use App\Http\Controllers\Api\V1\SaleController;
@@ -219,6 +220,11 @@ Route::prefix('v1')->group(function (): void {
             Route::post('/{id}/reset-password', [SalesController::class, 'resetPassword'])->whereNumber('id');
             Route::delete('/{id}', [SalesController::class, 'destroy'])->whereNumber('id');
         });
+
+    // Konfigurasi realtime untuk klien login (semua role): app key Reverb
+    // mengikuti konfigurasi server saat ini, bukan tertanam di build klien.
+    Route::middleware(['auth:sanctum', 'auth.session_valid'])
+        ->get('/realtime-config', RealtimeConfigController::class);
 
     Route::prefix('notifications')
         ->middleware(['auth:sanctum', 'auth.session_valid'])
