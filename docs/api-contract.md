@@ -558,6 +558,7 @@ Endpoint orkestrasi untuk membuat barang baru beserta modal opsional dan stok aw
 - **Endpoints:**
   - `GET /api/v1/orders`, `GET /api/v1/orders/{id}`, `POST /api/v1/orders`, `PATCH /api/v1/orders/{id}`, `POST /api/v1/orders/{id}/confirm`
   - `PATCH /api/v1/admin/orders/{id}` (revisi confirmed oleh admin), `POST /api/v1/admin/orders/{id}/cancel` (pembatalan oleh admin)
+  - `DELETE /api/v1/orders/{id}` (hapus draft milik sales sendiri), `DELETE /api/v1/admin/orders/{id}` (hapus draft oleh admin utama toko sendiri). Hanya status `draft`; terkonfirmasi/final ditolak `422 INVALID_ORDER_STATUS`, sales lain `403`, toko lain `404`. Hold aktif dilepas, stok fisik tidak berkurang, audit log `order.draft_deleted` mencatat pelaku, waktu, dan nomor draft. Draft terhapus (soft delete) tidak tampil di daftar/detail dan tidak bisa dikonfirmasi.
   - `GET /api/v1/products/{id}/bookings` (ringkasan booking `sales_name` & `reserved_pieces` tanpa detail customer/harga/order sales lain)
 - **Kontrak lengkap:** Lihat [`docs/frontend-orders-reservation-handoff.md`](frontend-orders-reservation-handoff.md).
 

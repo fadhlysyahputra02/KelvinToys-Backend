@@ -1002,6 +1002,105 @@ class OrderService
     }
 
     /**
+     * Hapus draft pesanan (soft delete): hanya status draft, sales
+     * hanya draft miliknya, admin utama draft di tokonya (scope toko
+     * membuat draft toko lain tidak terlihat/404). Hold aktif dilepas
+     * dan alokasi lokasinya kembali tersedia; stok fisik tidak
+     * berkurang. Jejak siapa/kapan/nomor draft masuk audit log.
+     *
+     * @return array<string, mixed>
+     */
+    public function deleteDraft(
+        int $orderId,
+        User $actor,
+        bool $asAdmin = false,
+        ?string $ipAddress = null,
+        ?string $userAgent = null,
+    ): array {
+        return DB::transaction(function () use ($orderId, $actor, $asAdmin, $ipAddress, $userAgent): array {
+            $order = Order::query()->lockForUpdate()->find($orderId);
+            if ($order === null) {
+                return $this->error('NOT_FOUND', 'Pesanan tidak ditemukan.', 404);
+            }
+
+            if ($asAdmin) {
+                if (! $actor->isAdministrator()) {
+                    return $this->error('FORBIDDEN', 'Hanya admin utama yang dapat menghapus draft lewat endpoint admin.', 403);
+                }
+            } elseif ($actor->isSales()) {
+                if ((int) $order->owner_id !== (int) $actor->id) {
+                    return $this->error('FORBIDDEN', 'Anda hanya dapat menghapus draft pesanan milik sendiri.', 403);
+                }
+            } elseif (! $actor->isAdministrator()) {
+                return $this->error('FORBIDDEN', 'Anda tidak memiliki hak akses untuk menghapus draft pesanan.', 403);
+            }
+
+            if ($order->status !== Order::STATUS_DRAFT) {
+                return $this->error('INVALID_ORDER_STATUS', 'Hanya draft pesanan yang dapat dihapus. Pesanan terkonfirmasi atau final tidak dapat dihapus.', 422);
+            }
+
+            $now = now();
+            $releasedHolds = [];
+
+            $activeHolds = StockHold::query()
+                ->where('order_id', $order->id)
+                ->where('status', StockHold::STATUS_ACTIVE)
+                ->lockForUpdate()
+                ->get();
+            foreach ($activeHolds as $hold) {
+                $hold->status = $hold->expires_at !== null && $hold->expires_at->isPast()
+                    ? StockHold::STATUS_EXPIRED
+                    : StockHold::STATUS_RELEASED;
+                $hold->released_at = $now;
+                $hold->release_reason = 'draft_deleted';
+                $hold->save();
+
+                $releasedHolds[] = [
+                    'hold_id' => (int) $hold->id,
+                    'product_id' => (int) $hold->product_id,
+                    'released_pieces' => (int) $hold->held_pieces,
+                ];
+            }
+            $this->stockLocations->releaseOrderHoldAllocations(
+                (int) $order->id,
+                actor: $actor,
+                notes: 'Draft pesanan '.$order->order_number.' dihapus oleh '.$actor->name.' ('.$actor->username.').',
+            );
+
+            $orderNumber = $order->order_number;
+            $order->deleted_by = $actor->id;
+            $order->version = ((int) $order->version) + 1;
+            $order->save();
+            $order->delete();
+
+            AuditLog::query()->create([
+                'actor_id' => $actor->id,
+                'target_type' => 'order',
+                'entity_id' => $order->id,
+                'action' => 'order.draft_deleted',
+                'changes' => [
+                    'order_number' => $orderNumber,
+                    'owner_id' => (int) $order->owner_id,
+                    'deleted_by' => (int) $actor->id,
+                    'deleted_by_name' => $actor->name,
+                    'deleted_by_username' => $actor->username,
+                    'deleted_at' => $now->toIso8601String(),
+                    'total_amount' => (string) $order->total_amount,
+                    'released_holds' => $releasedHolds,
+                ],
+                'ip_address' => $ipAddress,
+                'user_agent' => $userAgent,
+            ]);
+
+            return [
+                'deleted' => true,
+                'order_id' => (int) $order->id,
+                'order_number' => $orderNumber,
+            ];
+        });
+    }
+
+    /**
      * Admin cancels a draft or confirmed order, releasing any active bookings exactly once.
      *
      * @return array<string, mixed>

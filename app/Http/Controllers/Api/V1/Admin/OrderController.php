@@ -78,6 +78,32 @@ class OrderController extends Controller
         return $this->respondOrderResult($result);
     }
 
+    public function destroy(Request $request, int $id): JsonResponse
+    {
+        /** @var User $actor */
+        $actor = $request->user();
+
+        $result = $this->orderService->deleteDraft(
+            orderId: $id,
+            actor: $actor,
+            asAdmin: true,
+            ipAddress: $request->ip(),
+            userAgent: $request->userAgent(),
+        );
+
+        if (! empty($result['error'])) {
+            $err = $result['error'];
+
+            return ApiResponse::error($err['code'], $err['message'], $err['status'], $err['details']);
+        }
+
+        return ApiResponse::success([
+            'deleted' => true,
+            'order_id' => $result['order_id'],
+            'order_number' => $result['order_number'],
+        ]);
+    }
+
     /**
      * @param  array<string, mixed>  $result
      */

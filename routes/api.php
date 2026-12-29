@@ -121,6 +121,7 @@ Route::prefix('v1')->group(function (): void {
             Route::post('/', [OrderController::class, 'store']);
             Route::get('/{id}', [OrderController::class, 'show'])->whereNumber('id');
             Route::patch('/{id}', [OrderController::class, 'update'])->whereNumber('id');
+            Route::delete('/{id}', [OrderController::class, 'destroy'])->whereNumber('id');
             Route::post('/{id}/confirm', [OrderController::class, 'confirm'])->whereNumber('id');
             Route::put('/{id}/hold-line', [DraftHoldController::class, 'setHoldLine'])->whereNumber('id');
             Route::post('/{id}/hold/heartbeat', [DraftHoldController::class, 'heartbeat'])->whereNumber('id');
@@ -131,6 +132,7 @@ Route::prefix('v1')->group(function (): void {
     Route::prefix('admin/orders')
         ->middleware(['auth:sanctum', 'auth.session_valid', 'role:'.User::ROLE_ADMINISTRATOR, 'throttle:admin-sensitive'])
         ->group(function (): void {
+            Route::delete('/{id}', [AdminOrderController::class, 'destroy'])->whereNumber('id');
             Route::patch('/{id}', [AdminOrderController::class, 'revise'])->whereNumber('id');
             Route::post('/{id}/cancel', [AdminOrderController::class, 'cancel'])->whereNumber('id');
             Route::post('/{id}/finalize-preview', [OrderFinalizeController::class, 'preview'])->whereNumber('id');
