@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Models\SalesReturn;
 use App\Models\User;
 use App\Support\ApiResponse;
+use App\Support\BusinessDateFilter;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Validation\Rule;
@@ -70,13 +71,9 @@ class ReturnController extends Controller
             });
         }
 
-        if (! empty($validated['date_from'])) {
-            $query->whereDate('posted_at', '>=', $validated['date_from']);
-        }
-
-        if (! empty($validated['date_to'])) {
-            $query->whereDate('posted_at', '<=', $validated['date_to']);
-        }
+        // Tanggal bisnis Asia/Jakarta -> rentang UTC, bukan whereDate()
+        // yang bergantung zona sesi database (lihat BusinessDateFilter).
+        BusinessDateFilter::apply($query, 'posted_at', $validated['date_from'] ?? null, $validated['date_to'] ?? null);
 
         $paginator = $query->paginate($perPage);
 
