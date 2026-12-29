@@ -29,9 +29,16 @@ use Illuminate\Support\Facades\DB;
  *   agregat tetap 300). Ditolak 422 INSUFFICIENT_AVAILABLE_STOCK bila
  *   selisih melebihi stok TERSEDIA store (fisik - reservasi pesanan
  *   confirmed - hold draft di store).
- * - edit qty turun: selisihnya kembali ke store.
- * - hapus baris stok gudang luar: seluruh qty-nya kembali ke store.
- * Semua atomik dalam satu transaksi dan tercatat sebagai transfer
+ * - edit qty turun / hapus baris ber-qty: DITOLAK 422
+ *   WAREHOUSE_TRANSFER_APPROVAL_REQUIRED tanpa menggerakkan stok.
+ *   Pindah gudang luar -> store oleh admin_gudang hanya lewat
+ *   pengajuan POST /warehouse-transfer-requests (selisih qty untuk
+ *   edit turun, qty penuh untuk hapus baris) yang baru mengurangi
+ *   gudang luar setelah disetujui admin utama; endpoint lama ini
+ *   tidak boleh menjadi jalan pintas tanpa persetujuan itu. Hapus
+ *   langsung hanya baris kosong qty 0 (tidak ada stok berpindah).
+ * Semua pindahan yang benar-benar terjadi atomik dalam satu
+ * transaksi dan tercatat sebagai transfer
  * (stock_transfers + pasangan stock_movements transfer_out/
  * transfer_in ber-referensi stock_transfer, aktor, qty sebelum/
  * sesudah kedua lokasi) lewat StockTransferService yang sama dengan
@@ -190,10 +197,14 @@ class AdminGudangProductController extends Controller
     }
 
     /**
-     * Hapus barang dari gudang luar ini: seluruh qty baris stoknya
-     * KEMBALI ke lokasi store (transfer gudang luar -> store, total
-     * agregat tetap), lalu baris stok lokasinya dibuang. Ditolak bila
-     * masih ada reservasi/hold aktif di lokasi ini.
+     * Hapus baris stok gudang luar ini. Hanya baris kosong qty 0 yang
+     * bisa dihapus langsung (tidak ada stok yang berpindah). Baris
+     * ber-qty ditolak 422 WAREHOUSE_TRANSFER_APPROVAL_REQUIRED tanpa
+     * perubahan apa pun: qty-nya harus diajukan pindah ke store
+     * lewat POST /warehouse-transfer-requests dan disetujui admin
+     * utama dulu; sesudah disetujui barisnya kosong dan baru bisa
+     * dihapus di sini. Ditolak juga bila masih ada reservasi/hold
+     * aktif di lokasi ini.
      */
     public function destroy(Request $request, int $id): JsonResponse
     {
@@ -236,22 +247,21 @@ class AdminGudangProductController extends Controller
             $transferId = null;
 
             if ($removedQty > 0) {
-                // Seluruh qty kembali ke store; baris gudang luar
-                // menjadi 0 lalu dibuang di bawah. Log transfer
-                // mencatat qty sebelum/sesudah kedua lokasi.
-                $transfer = $this->transfers->recordTransfer(
+                // Baris ber-qty tidak boleh dihapus langsung: itu
+                // memindahkan qty ke store tanpa persetujuan admin
+                // utama. Tolak tanpa menggerakkan stok; pengajuannya
+                // lewat POST /warehouse-transfer-requests sebesar
+                // qty penuh baris ini.
+                return ['error' => $this->approvalRequiredError(
                     product: $product,
-                    fromLocation: $location,
-                    toLocation: $storeLocation,
-                    quantityPieces: $removedQty,
-                    reason: "Barang dihapus dari {$location->label()} oleh {$actor->name}; qty kembali ke store",
-                    actor: $actor,
-                    ipAddress: $request->ip(),
-                    userAgent: $request->userAgent(),
-                    writeAudit: false,
-                    broadcastReason: 'external_warehouse_stock_removed',
-                );
-                $transferId = (int) $transfer->id;
+                    location: $location,
+                    storeLocation: $storeLocation,
+                    quantityBefore: $removedQty,
+                    quantityAfter: 0,
+                    message: "Baris stok {$location->label()} masih berisi {$removedQty} pcs sehingga tidak bisa dihapus langsung. "
+                        ."Ajukan pindah {$removedQty} pcs ke Store lewat menu Ajukan Pindah ke Store dan tunggu persetujuan Admin Utama; "
+                        .'setelah disetujui qty berpindah ke Store dan baris kosongnya bisa dihapus. Stok belum berubah.',
+                )];
             } else {
                 // Hapus baris qty 0 tetap tercatat, tanpa transfer.
                 StockMovement::query()->create([
@@ -326,7 +336,7 @@ class AdminGudangProductController extends Controller
             return ApiResponse::error($code, $message, $status, $details);
         }
 
-        $this->notifyAdmins($actor, $location, $result['product'], 'dihapus dari gudang luar, qty-nya kembali ke store');
+        $this->notifyAdmins($actor, $location, $result['product'], 'baris kosongnya dihapus dari gudang luar');
 
         return ApiResponse::success([
             'deleted' => true,
@@ -365,10 +375,14 @@ class AdminGudangProductController extends Controller
     }
 
     /**
-     * Set qty absolut gudang luar sebagai pindahan dari/ke store:
+     * Set qty absolut gudang luar sebagai pindahan dari store:
      * selisih naik diambil dari stok tersedia store (ditolak bila
-     * melebihi), selisih turun kembali ke store. Atomik + tercatat
-     * transfer; total agregat tidak berubah.
+     * melebihi). Selisih turun DITOLAK 422
+     * WAREHOUSE_TRANSFER_APPROVAL_REQUIRED tanpa menggerakkan stok:
+     * pindah gudang luar -> store harus diajukan lewat
+     * POST /warehouse-transfer-requests sebesar selisihnya dan
+     * disetujui admin utama dulu. Atomik + tercatat transfer; total
+     * agregat tidak berubah.
      *
      * @return array<string, mixed>
      */
@@ -422,6 +436,25 @@ class AdminGudangProductController extends Controller
             $storeBefore = (int) ($storeEntry['quantity_pieces'] ?? 0);
             $storeAvailable = (int) ($storeEntry['available_pieces'] ?? 0);
 
+            if ($delta < 0) {
+                // Edit turun tidak boleh langsung mengurangi gudang
+                // luar/menambah store: itu bypass persetujuan admin
+                // utama. Tolak tanpa perubahan; selisihnya diajukan
+                // lewat POST /warehouse-transfer-requests.
+                $requested = -$delta;
+
+                return ['error' => $this->approvalRequiredError(
+                    product: $product,
+                    location: $location,
+                    storeLocation: $storeLocation,
+                    quantityBefore: $beforeQty,
+                    quantityAfter: $quantityPieces,
+                    message: "Menurunkan qty {$location->label()} dari {$beforeQty} menjadi {$quantityPieces} pcs tidak bisa langsung. "
+                        ."Selisih {$requested} pcs harus diajukan pindah ke Store lewat menu Ajukan Pindah ke Store "
+                        .'dan disetujui Admin Utama dulu; sebelum disetujui stok gudang ini belum berkurang.',
+                )];
+            }
+
             if ($delta > $storeAvailable) {
                 return ['error' => [
                     'INSUFFICIENT_AVAILABLE_STOCK',
@@ -445,9 +478,7 @@ class AdminGudangProductController extends Controller
             $transferId = null;
             $reasonText = $reason !== null && trim($reason) !== ''
                 ? trim($reason)
-                : ($delta >= 0
-                    ? "Qty {$location->label()} ditambah dari store oleh {$actor->name}"
-                    : "Qty {$location->label()} dikurangi, selisih kembali ke store oleh {$actor->name}");
+                : "Qty {$location->label()} ditambah dari store oleh {$actor->name}";
 
             if ($delta > 0) {
                 $transfer = $this->transfers->recordTransfer(
@@ -455,20 +486,6 @@ class AdminGudangProductController extends Controller
                     fromLocation: $storeLocation,
                     toLocation: $location,
                     quantityPieces: $delta,
-                    reason: $reasonText,
-                    actor: $actor,
-                    ipAddress: $request->ip(),
-                    userAgent: $request->userAgent(),
-                    writeAudit: false,
-                    broadcastReason: 'external_warehouse_adjustment',
-                );
-                $transferId = (int) $transfer->id;
-            } elseif ($delta < 0) {
-                $transfer = $this->transfers->recordTransfer(
-                    product: $product,
-                    fromLocation: $location,
-                    toLocation: $storeLocation,
-                    quantityPieces: -$delta,
                     reason: $reasonText,
                     actor: $actor,
                     ipAddress: $request->ip(),
@@ -553,6 +570,41 @@ class AdminGudangProductController extends Controller
                 'transfer_id' => $transferId,
             ];
         });
+    }
+
+    /**
+     * Penolakan edit turun/hapus ber-qty admin_gudang: stok tidak
+     * bergerak, qty yang diminta pindah (selisih edit turun / qty
+     * penuh hapus baris) harus diajukan dan disetujui admin utama.
+     * Pesannya ditampilkan frontend apa adanya (dialog edit qty dan
+     * hapus baris kosong menampilkan pesan penolakan backend).
+     *
+     * @return array{0: string, 1: string, 2: int, 3: array<string, mixed>}
+     */
+    private function approvalRequiredError(
+        Product $product,
+        StockLocation $location,
+        StockLocation $storeLocation,
+        int $quantityBefore,
+        int $quantityAfter,
+        string $message,
+    ): array {
+        return [
+            'WAREHOUSE_TRANSFER_APPROVAL_REQUIRED',
+            $message,
+            422,
+            [
+                'product_id' => (int) $product->id,
+                'direction' => 'warehouse_to_store',
+                'from_stock_location_id' => (int) $location->id,
+                'to_stock_location_id' => (int) $storeLocation->id,
+                'quantity_before' => $quantityBefore,
+                'quantity_after' => $quantityAfter,
+                'requested_pieces' => $quantityBefore - $quantityAfter,
+                'requires_admin_approval' => true,
+                'transfer_request_endpoint' => '/api/v1/warehouse-transfer-requests',
+            ],
+        ];
     }
 
     private function storePhysicalPieces(Product $product, StockLocation $storeLocation): int

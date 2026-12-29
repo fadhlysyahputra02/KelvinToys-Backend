@@ -13,10 +13,10 @@ use App\Http\Controllers\Api\V1\Admin\ProductController as AdminProductControlle
 use App\Http\Controllers\Api\V1\Admin\ProductCostController;
 use App\Http\Controllers\Api\V1\Admin\ProductImportController;
 use App\Http\Controllers\Api\V1\Admin\SalesController;
-use App\Http\Controllers\Api\V1\Admin\StockOperationController;
-use App\Http\Controllers\Api\V1\Admin\UnifiedProductController;
 use App\Http\Controllers\Api\V1\Admin\StockLocationController;
+use App\Http\Controllers\Api\V1\Admin\StockOperationController;
 use App\Http\Controllers\Api\V1\Admin\StockTransferController;
+use App\Http\Controllers\Api\V1\Admin\UnifiedProductController;
 use App\Http\Controllers\Api\V1\AdminGudang\AdminGudangProductController;
 use App\Http\Controllers\Api\V1\AppUpdateController;
 use App\Http\Controllers\Api\V1\AuthController;
@@ -34,6 +34,7 @@ use App\Http\Controllers\Api\V1\ReturnController;
 use App\Http\Controllers\Api\V1\SaleController;
 use App\Http\Controllers\Api\V1\StockMovementController;
 use App\Http\Controllers\Api\V1\Warehouse\WarehouseChecklistController;
+use App\Http\Controllers\Api\V1\WarehouseTransferRequestController;
 use App\Models\User;
 use App\Support\ApiResponse;
 use Illuminate\Support\Facades\Route;
@@ -261,10 +262,13 @@ Route::prefix('v1')->group(function (): void {
 
     // Stok gudang luar untuk admin_gudang: tambah/hapus/edit qty di
     // gudang luar tempat ia terikat saja (tanpa harga/modal).
-    // Semantiknya pindahan dari store, bukan stok baru: naik
-    // mengambil dari stok tersedia store, turun/hapus kembali ke
-    // store, tercatat transfer. Belum terikat ditolak 403
-    // ADMIN_GUDANG_LOCATION_REQUIRED.
+    // Semantiknya pindahan dari store, bukan stok baru: tambah/edit
+    // naik mengambil dari stok tersedia store, tercatat transfer.
+    // Edit turun/hapus baris ber-qty DITOLAK 422
+    // WAREHOUSE_TRANSFER_APPROVAL_REQUIRED tanpa menggerakkan stok
+    // (pindah ke store hanya lewat pengajuan persetujuan admin
+    // utama di bawah); hapus langsung hanya baris kosong qty 0.
+    // Belum terikat ditolak 403 ADMIN_GUDANG_LOCATION_REQUIRED.
     Route::prefix('admin-gudang/products')
         ->middleware(['auth:sanctum', 'auth.session_valid', 'role:'.User::ROLE_ADMIN_GUDANG, 'throttle:warehouse-actions'])
         ->group(function (): void {
@@ -289,6 +293,26 @@ Route::prefix('v1')->group(function (): void {
         'Role gudang lama sudah dihapus. Stok gudang luar dikelola admin_gudang lewat menu admin gudang, stok store oleh admin utama.',
         410,
     ))->where('any', '.*');
+
+    // Permintaan pindah stok gudang luar -> store: admin_gudang
+    // mengajukan (gudang asal dari ikatannya, stok belum bergerak),
+    // admin utama menyetujui/menolak. Daftar: admin_gudang hanya
+    // gudangnya, admin utama semua permintaan tokonya.
+    Route::prefix('warehouse-transfer-requests')
+        ->middleware(['auth:sanctum', 'auth.session_valid'])
+        ->group(function (): void {
+            Route::middleware(['role:'.User::ROLE_ADMIN_GUDANG.','.User::ROLE_ADMINISTRATOR])
+                ->get('/', [WarehouseTransferRequestController::class, 'index']);
+            Route::middleware(['role:'.User::ROLE_ADMIN_GUDANG, 'throttle:warehouse-actions'])
+                ->post('/', [WarehouseTransferRequestController::class, 'store']);
+        });
+
+    Route::prefix('admin/warehouse-transfer-requests')
+        ->middleware(['auth:sanctum', 'auth.session_valid', 'role:'.User::ROLE_ADMINISTRATOR, 'throttle:admin-sensitive'])
+        ->group(function (): void {
+            Route::post('/{id}/approve', [WarehouseTransferRequestController::class, 'approve'])->whereNumber('id');
+            Route::post('/{id}/reject', [WarehouseTransferRequestController::class, 'reject'])->whereNumber('id');
+        });
 
     // Riwayat pergerakan stok admin_gudang: hanya gudang luarnya.
     Route::prefix('admin-gudang')

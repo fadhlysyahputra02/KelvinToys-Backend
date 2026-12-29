@@ -3,6 +3,7 @@
 namespace App\Models;
 
 use App\Models\Concerns\BelongsToStore;
+use Carbon\CarbonInterface;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
@@ -37,6 +38,9 @@ class StockMovement extends Model
 
     public const TYPE_RETURN_OFFSET = 'return_offset';
 
+    /** Permintaan pindah stok gudang luar ditolak admin utama (delta 0, stok tidak bergerak). */
+    public const TYPE_WAREHOUSE_TRANSFER_REJECTED = 'warehouse_transfer_rejected';
+
     /** @var list<string> */
     public const ALL_TYPES = [
         'initial_stock',
@@ -55,6 +59,7 @@ class StockMovement extends Model
         'return_inspection_unsellable',
         'external_warehouse_adjustment',
         'external_warehouse_stock_removed',
+        self::TYPE_WAREHOUSE_TRANSFER_REJECTED,
     ];
 
     /**
@@ -82,6 +87,7 @@ class StockMovement extends Model
         'return_inspection_unsellable' => 'Retur tidak layak jual',
         'external_warehouse_adjustment' => 'Penyesuaian stok gudang luar',
         'external_warehouse_stock_removed' => 'Barang dihapus dari gudang luar',
+        self::TYPE_WAREHOUSE_TRANSFER_REJECTED => 'Permintaan transfer ditolak',
         'mark_unsellable' => 'Ditandai tidak layak jual',
         'receive_unsellable' => 'Penerimaan stok tidak layak jual',
         'restore_sellable' => 'Dikembalikan layak jual',
@@ -247,7 +253,12 @@ class StockMovement extends Model
      * stock_location/from_stock_location/to_stock_location,
      * reference_type/id, actor, notes, created_at); field baru:
      * event_id, movement_ids, type, label, quantity, direction,
-     * quantity_delta_for_location, from_location/to_location/location,
+     * quantity_delta_for_location, transfer_direction
+     * (store_to_warehouse/warehouse_to_store, null bukan transfer),
+     * narrative (kalimat manusia siap tampil untuk event transfer:
+     * siapa memindahkan berapa dari mana ke mana, sisa tiap lokasi,
+     * tanggal + jam WIB; null bukan transfer),
+     * from_location/to_location/location,
      * from_balance_before/after, to_balance_before/after,
      * total_before/after, stock_bucket_label, reference{...},
      * transfer_id/order_id/checklist_id/dll, occurred_at.
@@ -265,6 +276,7 @@ class StockMovement extends Model
         ?StockMovement $counterpart = null,
         ?int $filteredLocationId = null,
         ?array $reference = null,
+        ?array $transferRequest = null,
     ): array {
         $isTransfer = $this->isTransfer();
         $out = $isTransfer && $this->movement_type === self::TYPE_TRANSFER_IN ? $counterpart : $this;
@@ -276,9 +288,12 @@ class StockMovement extends Model
 
         $type = $isTransfer ? self::TYPE_TRANSFER : (string) $this->movement_type;
         $delta = (int) $this->quantity_delta;
+        $isTransferRejected = $this->movement_type === self::TYPE_WAREHOUSE_TRANSFER_REJECTED;
         $quantity = $isTransfer
             ? abs((int) ($out?->quantity_delta ?? $in?->quantity_delta ?? $delta))
-            : abs($delta);
+            : ($isTransferRejected && $transferRequest !== null
+                ? (int) ($transferRequest['quantity_pieces'] ?? 0)
+                : abs($delta));
 
         $fromId = $this->from_stock_location_id !== null ? (int) $this->from_stock_location_id : null;
         $toId = $this->to_stock_location_id !== null ? (int) $this->to_stock_location_id : null;
@@ -337,16 +352,20 @@ class StockMovement extends Model
 
         $fromBalanceBefore = $isTransfer
             ? $out?->location_balance_before
-            : ($fromId !== null && $delta < 0 ? $this->location_balance_before : null);
+            : ($isTransferRejected ? $this->location_balance_before
+                : ($fromId !== null && $delta < 0 ? $this->location_balance_before : null));
         $fromBalanceAfter = $isTransfer
             ? $out?->location_balance_after
-            : ($fromId !== null && $delta < 0 ? $this->location_balance_after : null);
+            : ($isTransferRejected ? $this->location_balance_after
+                : ($fromId !== null && $delta < 0 ? $this->location_balance_after : null));
         $toBalanceBefore = $isTransfer
             ? $in?->location_balance_before
-            : ($toId !== null && $delta > 0 ? $this->location_balance_before : null);
+            : ($isTransferRejected ? ($transferRequest['to_balance'] ?? null)
+                : ($toId !== null && $delta > 0 ? $this->location_balance_before : null));
         $toBalanceAfter = $isTransfer
             ? $in?->location_balance_after
-            : ($toId !== null && $delta > 0 ? $this->location_balance_after : null);
+            : ($isTransferRejected ? ($transferRequest['to_balance'] ?? null)
+                : ($toId !== null && $delta > 0 ? $this->location_balance_after : null));
 
         $referenceType = $this->reference_type !== null && $this->reference_type !== ''
             ? (string) $this->reference_type
@@ -366,6 +385,60 @@ class StockMovement extends Model
         $product = $this->relationLoaded('product') ? $this->product : null;
         $actor = $this->relationLoaded('actor') ? $this->actor : null;
         $occurredAt = ($out ?? $this)->created_at?->toIso8601String();
+
+        $transferDirection = null;
+        if ($isTransferRejected) {
+            $transferDirection = StockTransfer::DIRECTION_WAREHOUSE_TO_STORE;
+        }
+        if ($isTransfer && $fromLocation !== null && $toLocation !== null) {
+            $transferDirection = $fromLocation->isStore() && $toLocation->isExternal()
+                ? StockTransfer::DIRECTION_STORE_TO_WAREHOUSE
+                : ($fromLocation->isExternal() && $toLocation->isStore()
+                    ? StockTransfer::DIRECTION_WAREHOUSE_TO_STORE
+                    : null);
+        }
+        $narrative = null;
+        if ($isTransfer && $transferRequest !== null) {
+            // Transfer hasil persetujuan permintaan admin_gudang:
+            // narasi menyebut pengaju dan penyetuju.
+            $narrative = $this->transferRequestNarrative(
+                approved: true,
+                transferRequest: $transferRequest,
+                quantity: $quantity,
+                productName: $product?->name ?? $this->product_name_snapshot,
+                itemCode: $product?->item_code ?? $this->item_code_snapshot,
+                fromLocation: $fromLocation,
+                toLocation: $toLocation,
+                fromBalanceAfter: $fromBalanceAfter !== null ? (int) $fromBalanceAfter : null,
+                toBalanceAfter: $toBalanceAfter !== null ? (int) $toBalanceAfter : null,
+                occurredAt: ($out ?? $this)->created_at,
+            );
+        } elseif ($isTransfer) {
+            $narrative = $this->transferNarrative(
+                actorName: $actor?->name ?? $actor?->username,
+                quantity: $quantity,
+                productName: $product?->name ?? $this->product_name_snapshot,
+                itemCode: $product?->item_code ?? $this->item_code_snapshot,
+                fromLocation: $fromLocation,
+                toLocation: $toLocation,
+                fromBalanceAfter: $fromBalanceAfter !== null ? (int) $fromBalanceAfter : null,
+                toBalanceAfter: $toBalanceAfter !== null ? (int) $toBalanceAfter : null,
+                occurredAt: ($out ?? $this)->created_at,
+            );
+        } elseif ($isTransferRejected && $transferRequest !== null) {
+            $narrative = $this->transferRequestNarrative(
+                approved: false,
+                transferRequest: $transferRequest,
+                quantity: $quantity,
+                productName: $product?->name ?? $this->product_name_snapshot,
+                itemCode: $product?->item_code ?? $this->item_code_snapshot,
+                fromLocation: $fromLocation,
+                toLocation: $toLocation,
+                fromBalanceAfter: $fromBalanceAfter !== null ? (int) $fromBalanceAfter : null,
+                toBalanceAfter: $toBalanceAfter !== null ? (int) $toBalanceAfter : null,
+                occurredAt: $this->created_at,
+            );
+        }
 
         return [
             'id' => (int) ($out ?? $this)->id,
@@ -390,6 +463,8 @@ class StockMovement extends Model
             'quantity_delta' => $quantityDelta,
             'quantity_delta_for_location' => $quantityDeltaForLocation,
             'direction' => $direction,
+            'transfer_direction' => $transferDirection,
+            'narrative' => $narrative,
             'product_id' => $this->product_id !== null ? (int) $this->product_id : null,
             'product' => [
                 'id' => $this->product_id !== null ? (int) $this->product_id : null,
@@ -425,6 +500,11 @@ class StockMovement extends Model
             'reference_type' => $referenceType,
             'reference_id' => (int) $this->reference_id,
             'transfer_id' => $referenceType === 'stock_transfer' ? $referenceId : null,
+            'warehouse_transfer_request_id' => $transferRequest !== null
+                ? (int) $transferRequest['id']
+                : ($referenceType === 'warehouse_transfer_request' ? $referenceId : null),
+            'requested_by' => $transferRequest['requested_by'] ?? null,
+            'reviewed_by' => $transferRequest['reviewed_by'] ?? null,
             'order_id' => $reference['order_id'] ?? ($referenceType === 'order' ? $referenceId : null),
             'checklist_id' => $referenceType === 'warehouse_checklist' ? $referenceId : null,
             'sales_return_id' => $referenceType === 'sales_return' ? $referenceId : null,
@@ -443,6 +523,103 @@ class StockMovement extends Model
         ];
     }
 
+    /**
+     * Kalimat riwayat transfer siap tampil, dua arah sama bentuknya:
+     * "{aktor} memindahkan {qty} pcs {barang} ({kode}) dari {asal}
+     * ke {tujuan}. Sisa {asal}: {x} pcs; sisa {tujuan}: {y} pcs.
+     * {tanggal} pukul {jam} WIB."
+     * Tanggal/jam selalu Asia/Jakarta (WIB) walau created_at UTC.
+     */
+    private function transferNarrative(
+        ?string $actorName,
+        int $quantity,
+        ?string $productName,
+        ?string $itemCode,
+        ?StockLocation $fromLocation,
+        ?StockLocation $toLocation,
+        ?int $fromBalanceAfter,
+        ?int $toBalanceAfter,
+        ?CarbonInterface $occurredAt = null,
+    ): string {
+        $actorLabel = $actorName !== null && trim($actorName) !== '' ? trim($actorName) : 'Pengguna';
+        $productLabel = $productName !== null && trim($productName) !== '' ? trim($productName) : 'barang';
+        if ($itemCode !== null && trim($itemCode) !== '') {
+            $productLabel .= ' ('.trim($itemCode).')';
+        }
+        $fromLabel = $fromLocation?->label() ?? 'lokasi asal';
+        $toLabel = $toLocation?->label() ?? 'lokasi tujuan';
+
+        $sentence = "{$actorLabel} memindahkan {$quantity} pcs {$productLabel} "
+            ."dari {$fromLabel} ke {$toLabel}.";
+        if ($fromBalanceAfter !== null && $toBalanceAfter !== null) {
+            $sentence .= " Sisa {$fromLabel}: {$fromBalanceAfter} pcs; "
+                ."sisa {$toLabel}: {$toBalanceAfter} pcs.";
+        }
+        if ($occurredAt !== null) {
+            $jakarta = $occurredAt->copy()->setTimezone('Asia/Jakarta');
+            $sentence .= ' '.$jakarta->translatedFormat('j F Y')
+                .' pukul '.$jakarta->format('H.i').' WIB.';
+        }
+
+        return $sentence;
+    }
+
+    /**
+     * Kalimat riwayat permintaan pindah stok gudang luar:
+     * disetujui = siapa mengajukan, siapa menyetujui, berapa, dari
+     * mana ke mana, sisa tiap lokasi, tanggal + jam WIB; ditolak =
+     * siapa mengajukan, siapa menolak, stok tidak bergerak, sisa
+     * tiap lokasi, alasan penolakan bila ada, tanggal + jam WIB.
+     *
+     * @param  array<string, mixed>  $transferRequest
+     */
+    private function transferRequestNarrative(
+        bool $approved,
+        array $transferRequest,
+        int $quantity,
+        ?string $productName,
+        ?string $itemCode,
+        ?StockLocation $fromLocation,
+        ?StockLocation $toLocation,
+        ?int $fromBalanceAfter,
+        ?int $toBalanceAfter,
+        ?CarbonInterface $occurredAt = null,
+    ): string {
+        $requesterLabel = trim((string) ($transferRequest['requested_by']['name'] ?? ''))
+            ?: 'Admin gudang';
+        $reviewerLabel = trim((string) ($transferRequest['reviewed_by']['name'] ?? ''))
+            ?: 'Admin utama';
+        $productLabel = $productName !== null && trim($productName) !== '' ? trim($productName) : 'barang';
+        if ($itemCode !== null && trim($itemCode) !== '') {
+            $productLabel .= ' ('.trim($itemCode).')';
+        }
+        $fromLabel = $fromLocation?->label() ?? 'lokasi asal';
+        $toLabel = $toLocation?->label() ?? 'lokasi tujuan';
+
+        $sentence = "{$requesterLabel} mengajukan pindah {$quantity} pcs {$productLabel} "
+            ."dari {$fromLabel} ke {$toLabel}; ";
+        $sentence .= $approved
+            ? "{$reviewerLabel} menyetujui dan memindahkannya."
+            : "{$reviewerLabel} menolak permintaan itu sehingga stok tidak bergerak.";
+        if ($fromBalanceAfter !== null && $toBalanceAfter !== null) {
+            $sentence .= " Sisa {$fromLabel}: {$fromBalanceAfter} pcs; "
+                ."sisa {$toLabel}: {$toBalanceAfter} pcs.";
+        } elseif ($fromBalanceAfter !== null) {
+            $sentence .= " Sisa {$fromLabel}: {$fromBalanceAfter} pcs.";
+        }
+        $reviewReason = trim((string) ($transferRequest['review_reason'] ?? ''));
+        if (! $approved && $reviewReason !== '') {
+            $sentence .= " Alasan penolakan: {$reviewReason}.";
+        }
+        if ($occurredAt !== null) {
+            $jakarta = $occurredAt->copy()->setTimezone('Asia/Jakarta');
+            $sentence .= ' '.$jakarta->translatedFormat('j F Y')
+                .' pukul '.$jakarta->format('H.i').' WIB.';
+        }
+
+        return $sentence;
+    }
+
     public static function labelForReferenceType(string $referenceType): string
     {
         return match ($referenceType) {
@@ -454,6 +631,7 @@ class StockMovement extends Model
             'stock_receipt' => 'Penerimaan stok',
             'stock_operation' => 'Operasi stok',
             'stock_location' => 'Lokasi stok',
+            'warehouse_transfer_request' => 'Permintaan pindah stok gudang luar',
             default => ucfirst(str_replace('_', ' ', $referenceType)),
         };
     }

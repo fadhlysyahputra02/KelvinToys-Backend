@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Models\AuditLog;
 use App\Models\Order;
 use App\Models\SalesReturn;
 use App\Models\SalesReturnInspection;
@@ -10,6 +11,7 @@ use App\Models\StockMovement;
 use App\Models\StockOperation;
 use App\Models\StockReceipt;
 use App\Models\WarehouseChecklist;
+use App\Models\WarehouseTransferRequest;
 use Illuminate\Support\Collection;
 
 /**
@@ -36,12 +38,14 @@ class StockMovementHistoryService
     {
         $counterparts = $this->transferCounterparts($movements);
         $references = $this->references($movements);
+        $transferRequests = $this->transferRequestContexts($movements);
 
         return $movements
             ->map(fn (StockMovement $movement): array => $movement->toEventArray(
                 counterpart: $counterparts[(int) $movement->id] ?? null,
                 filteredLocationId: $filteredLocationId,
                 reference: $references[(int) $movement->id] ?? null,
+                transferRequest: $transferRequests[(int) $movement->id] ?? null,
             ))
             ->values()
             ->all();
@@ -111,6 +115,104 @@ class StockMovementHistoryService
             if ($counterpart !== null) {
                 $result[(int) $movement->id] = $counterpart;
             }
+        }
+
+        return $result;
+    }
+
+    /**
+     * Konteks permintaan pindah stok gudang luar per baris basis:
+     * event transfer hasil persetujuan (referensi stock_transfer
+     * yang dirujuk warehouse_transfer_requests.stock_transfer_id)
+     * dan event penolakan (referensi warehouse_transfer_request).
+     * Dipakai narasi riwayat menyebut pengaju + peninjau; saldo
+     * tujuan saat penolakan dibaca dari audit penolakannya karena
+     * baris movement penolakan hanya menyimpan saldo asal.
+     *
+     * @param  Collection<int, StockMovement>  $movements
+     * @return array<int, array<string, mixed>> keyed by id baris basis
+     */
+    private function transferRequestContexts(Collection $movements): array
+    {
+        $requestIds = $movements
+            ->where('reference_type', 'warehouse_transfer_request')
+            ->pluck('reference_id')
+            ->filter()
+            ->unique()
+            ->values();
+        $transferIds = $movements
+            ->where('reference_type', 'stock_transfer')
+            ->pluck('reference_id')
+            ->filter()
+            ->unique()
+            ->values();
+        if ($requestIds->isEmpty() && $transferIds->isEmpty()) {
+            return [];
+        }
+
+        $storeIds = $movements->pluck('store_id')->filter()->unique()->values();
+        $requests = WarehouseTransferRequest::withoutGlobalScopes()
+            ->with(['requester', 'reviewer'])
+            ->whereIn('store_id', $storeIds)
+            ->where(function ($query) use ($requestIds, $transferIds): void {
+                if ($requestIds->isNotEmpty()) {
+                    $query->orWhereIn('id', $requestIds);
+                }
+                if ($transferIds->isNotEmpty()) {
+                    $query->orWhereIn('stock_transfer_id', $transferIds);
+                }
+            })
+            ->get();
+        if ($requests->isEmpty()) {
+            return [];
+        }
+
+        $rejectedToBalances = AuditLog::withoutGlobalScopes()
+            ->whereIn('store_id', $storeIds)
+            ->where('target_type', 'warehouse_transfer_request')
+            ->where('action', 'warehouse_transfer_request.rejected')
+            ->whereIn('entity_id', $requests->pluck('id'))
+            ->get()
+            ->mapWithKeys(fn (AuditLog $audit): array => [
+                (int) $audit->entity_id => isset($audit->changes['to_balance'])
+                    ? (int) $audit->changes['to_balance']
+                    : null,
+            ]);
+
+        $byId = $requests->keyBy(fn (WarehouseTransferRequest $r): int => (int) $r->id);
+        $byTransferId = $requests
+            ->filter(fn (WarehouseTransferRequest $r): bool => $r->stock_transfer_id !== null)
+            ->keyBy(fn (WarehouseTransferRequest $r): int => (int) $r->stock_transfer_id);
+
+        $result = [];
+        foreach ($movements as $movement) {
+            $request = null;
+            if ($movement->reference_type === 'warehouse_transfer_request') {
+                $request = $byId->get((int) $movement->reference_id);
+            } elseif ($movement->reference_type === 'stock_transfer') {
+                $request = $byTransferId->get((int) $movement->reference_id);
+            }
+            if ($request === null || (int) $request->store_id !== (int) $movement->store_id) {
+                continue;
+            }
+
+            $result[(int) $movement->id] = [
+                'id' => (int) $request->id,
+                'status' => $request->status,
+                'quantity_pieces' => (int) $request->quantity_pieces,
+                'requested_by' => [
+                    'id' => (int) $request->requested_by,
+                    'name' => $request->requester?->name,
+                    'username' => $request->requester?->username,
+                ],
+                'reviewed_by' => $request->reviewed_by !== null ? [
+                    'id' => (int) $request->reviewed_by,
+                    'name' => $request->reviewer?->name,
+                    'username' => $request->reviewer?->username,
+                ] : null,
+                'review_reason' => $request->review_reason,
+                'to_balance' => $rejectedToBalances->get((int) $request->id),
+            ];
         }
 
         return $result;

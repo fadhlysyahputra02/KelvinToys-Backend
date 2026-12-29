@@ -19,12 +19,16 @@ use Illuminate\Support\Str;
  *
  * Jalur masuknya dua, semantiknya satu — stok gudang luar adalah
  * PINDAHAN dari store, bukan stok baru:
- * - admin utama: transfer eksplisit store -> gudang luar
- *   (transfer(), idempoten bila idempotency_key dikirim);
- * - admin_gudang: tambah/edit qty gudang luarnya mengambil selisih
- *   dari store, edit turun/hapus baris mengembalikan selisih/seluruh
- *   qty ke store (AdminGudangProductController, memakai
- *   recordTransfer() yang sama agar tidak dobel hitung).
+ * - admin utama: transfer eksplisit dua arah store <-> gudang luar
+ *   (transfer() + direction store_to_warehouse (default perilaku
+ *   lama) / warehouse_to_store, idempoten bila idempotency_key
+ *   dikirim);
+ * - admin_gudang: tambah/edit naik qty gudang luarnya mengambil
+ *   selisih dari store (AdminGudangProductController); edit
+ *   turun/hapus baris ber-qty ditolak di sana dan hanya berpindah
+ *   ke store lewat pengajuan yang disetujui admin utama
+ *   (WarehouseTransferRequestService). Keduanya memakai
+ *   recordTransfer() yang sama agar tidak dobel hitung.
  *
  * Atomik dalam satu transaksi: qty fisik asal berkurang dan tujuan
  * bertambah sebesar qty yang sama; total agregat produk tidak
@@ -42,6 +46,15 @@ class StockTransferService
     ) {}
 
     /**
+     * Transfer admin utama antara lokasi store dan satu gudang luar.
+     *
+     * $toStockLocationId adalah id GUDANG LUAR yang terlibat (field
+     * lama dipertahankan apa adanya demi kompatibilitas frontend):
+     * direction store_to_warehouse (default bila absen) berarti
+     * store -> gudang luar itu, warehouse_to_store berarti gudang
+     * luar itu -> store. Arah sebenarnya selalu terbaca dari
+     * from/to_stock_location_id + direction di respons.
+     *
      * @return array<string, mixed>
      */
     public function transfer(
@@ -53,6 +66,7 @@ class StockTransferService
         ?string $idempotencyKey = null,
         ?string $ipAddress = null,
         ?string $userAgent = null,
+        string $direction = StockTransfer::DIRECTION_STORE_TO_WAREHOUSE,
     ): array {
         $reason = trim($reason);
         $payloadHash = hash('sha256', (string) json_encode([
@@ -60,7 +74,21 @@ class StockTransferService
             'to_stock_location_id' => $toStockLocationId,
             'quantity_pieces' => $quantityPieces,
             'reason' => $reason,
+            'direction' => $direction,
         ]));
+        // Hash payload lama (sebelum direction ada): replay request
+        // lama tanpa direction sesudah deploy tetap dikenali sebagai
+        // transfer yang sama, bukan konflik. Hanya sah untuk arah
+        // default; arah balik tidak boleh cocok dengan hash lama.
+        $legacyPayloadHash = hash('sha256', (string) json_encode([
+            'product_id' => $productId,
+            'to_stock_location_id' => $toStockLocationId,
+            'quantity_pieces' => $quantityPieces,
+            'reason' => $reason,
+        ]));
+        $acceptedHashes = $direction === StockTransfer::DIRECTION_STORE_TO_WAREHOUSE
+            ? [$payloadHash, $legacyPayloadHash]
+            : [$payloadHash];
 
         try {
             return DB::transaction(function () use (
@@ -71,6 +99,8 @@ class StockTransferService
                 $actor,
                 $idempotencyKey,
                 $payloadHash,
+                $acceptedHashes,
+                $direction,
                 $ipAddress,
                 $userAgent,
             ): array {
@@ -81,7 +111,7 @@ class StockTransferService
                         ->lockForUpdate()
                         ->first();
                     if ($existing !== null) {
-                        if ($existing->payload_hash !== $payloadHash) {
+                        if (! in_array($existing->payload_hash, $acceptedHashes, true)) {
                             return $this->error(
                                 'IDEMPOTENCY_CONFLICT',
                                 'Idempotency key sudah digunakan dengan payload yang berbeda.',
@@ -102,21 +132,31 @@ class StockTransferService
                     return $this->error('PRODUCT_INACTIVE', 'Barang nonaktif tidak bisa ditransfer.', 422);
                 }
 
-                $fromLocation = $this->stockLocations->ensureStoreLocation((int) $actor->store_id);
-                $toLocation = StockLocation::withoutGlobalScopes()
+                $storeLocation = $this->stockLocations->ensureStoreLocation((int) $actor->store_id);
+                $warehouseLocation = StockLocation::withoutGlobalScopes()
                     ->where('store_id', $actor->store_id)
                     ->where('type', StockLocation::TYPE_EXTERNAL)
                     ->where('is_active', true)
                     ->lockForUpdate()
                     ->find($toStockLocationId);
-                if ($toLocation === null) {
+                if ($warehouseLocation === null) {
                     return $this->error(
                         'STOCK_LOCATION_INVALID',
-                        'Gudang luar tujuan tidak ditemukan, bukan milik toko ini, atau sedang nonaktif.',
+                        'Gudang luar tidak ditemukan, bukan milik toko ini, atau sedang nonaktif.',
                         422,
-                        ['to_stock_location_id' => $toStockLocationId],
+                        [
+                            'to_stock_location_id' => $toStockLocationId,
+                            'direction' => $direction,
+                        ],
                     );
                 }
+                // Arah menentukan asal/tujuan; gudang luar yang sama
+                // bisa jadi tujuan (store_to_warehouse) atau asal
+                // (warehouse_to_store). Batas qty selalu stok
+                // TERSEDIA lokasi asal di bawah.
+                [$fromLocation, $toLocation] = $direction === StockTransfer::DIRECTION_WAREHOUSE_TO_STORE
+                    ? [$warehouseLocation, $storeLocation]
+                    : [$storeLocation, $warehouseLocation];
 
                 $availability = collect($this->stockLocations->availabilityByLocation($product));
                 $fromEntry = $availability->firstWhere('location.id', (int) $fromLocation->id);
@@ -128,11 +168,13 @@ class StockTransferService
                 if ($quantityPieces > $fromAvailable) {
                     return $this->error(
                         'INSUFFICIENT_AVAILABLE_STOCK',
-                        'Qty transfer melebihi stok tersedia di lokasi store (fisik dikurangi reservasi dan hold).',
+                        "Qty transfer melebihi stok tersedia di {$fromLocation->label()} (fisik dikurangi reservasi dan hold).",
                         422,
                         [
                             'product_id' => (int) $product->id,
+                            'direction' => $direction,
                             'from_stock_location_id' => (int) $fromLocation->id,
+                            'to_stock_location_id' => (int) $toLocation->id,
                             'physical_pieces' => $fromPhysical,
                             'reserved_pieces' => $fromReserved,
                             'held_pieces' => $fromHeld,
@@ -155,18 +197,26 @@ class StockTransferService
                     userAgent: $userAgent,
                 );
 
+                // Admin gudang gudang luar yang terlibat diberi tahu
+                // dua arah: stok masuk ke gudangnya, atau stok
+                // ditarik admin utama dari gudangnya ke store.
+                $isPullBack = $direction === StockTransfer::DIRECTION_WAREHOUSE_TO_STORE;
                 $this->notifications->notifyChecklistLocationUsers(
                     storeId: (int) $actor->store_id,
                     exceptUserId: (int) $actor->id,
-                    type: 'stock_transfer.received',
-                    title: 'Stok transfer masuk gudang luar',
-                    body: "{$actor->name} mentransfer {$quantityPieces} pcs {$product->name} ({$product->item_code}) "
-                        ."dari lokasi store ke {$toLocation->label()}. Alasan: {$reason}",
+                    type: $isPullBack ? 'stock_transfer.pulled_back' : 'stock_transfer.received',
+                    title: $isPullBack
+                        ? 'Stok ditarik dari gudang luar ke store'
+                        : 'Stok transfer masuk gudang luar',
+                    body: "{$actor->name} memindahkan {$quantityPieces} pcs {$product->name} ({$product->item_code}) "
+                        ."dari {$fromLocation->label()} ke {$toLocation->label()}. "
+                        ."Sisa {$fromLocation->label()}: {$transfer->from_balance_after} pcs; "
+                        ."sisa {$toLocation->label()}: {$transfer->to_balance_after} pcs. Alasan: {$reason}",
                     targetType: 'product',
                     targetId: (int) $product->id,
                     targetPath: '/admin-gudang/barang/'.$product->id,
-                    dedupeKey: 'stock_transfer:'.$transfer->id.':received',
-                    locationIds: [(int) $toLocation->id],
+                    dedupeKey: 'stock_transfer:'.$transfer->id.':'.($isPullBack ? 'pulled_back' : 'received'),
+                    locationIds: [(int) $warehouseLocation->id],
                 );
 
                 $transfer->load(['product', 'fromStockLocation', 'toStockLocation', 'actor']);
@@ -180,7 +230,7 @@ class StockTransferService
                     ->where('idempotency_key', $idempotencyKey)
                     ->first();
                 if ($existing !== null) {
-                    if ($existing->payload_hash !== $payloadHash) {
+                    if (! in_array($existing->payload_hash, $acceptedHashes, true)) {
                         return $this->error(
                             'IDEMPOTENCY_CONFLICT',
                             'Idempotency key sudah digunakan dengan payload yang berbeda.',
@@ -208,9 +258,10 @@ class StockTransferService
      * product sudah dikunci (lockForUpdate) dan ketersediaan asal
      * (fisik - reservasi - hold) sudah divalidasi pemanggil;
      * $quantityPieces harus > 0. Dipakai transfer admin utama
-     * (store -> gudang luar) dan tambah/edit/hapus qty admin_gudang
-     * (store <-> gudang luarnya) agar kedua jalur konsisten dan
-     * tidak dobel hitung.
+     * (store <-> gudang luar, dua arah), tambah/edit naik qty
+     * admin_gudang (store -> gudang luarnya), dan persetujuan
+     * pengajuan admin_gudang (gudang luar -> store) agar semua
+     * jalur konsisten dan tidak dobel hitung.
      */
     public function recordTransfer(
         Product $product,
@@ -315,6 +366,11 @@ class StockTransferService
                     'item_code_snapshot' => $product->item_code,
                     'from_stock_location_id' => (int) $fromLocation->id,
                     'to_stock_location_id' => (int) $toLocation->id,
+                    'direction' => $fromLocation->isStore() && $toLocation->isExternal()
+                        ? StockTransfer::DIRECTION_STORE_TO_WAREHOUSE
+                        : ($fromLocation->isExternal() && $toLocation->isStore()
+                            ? StockTransfer::DIRECTION_WAREHOUSE_TO_STORE
+                            : null),
                     'quantity_pieces' => $quantityPieces,
                     'from_balance_before' => $fromBefore,
                     'from_balance_after' => $fromBefore - $quantityPieces,

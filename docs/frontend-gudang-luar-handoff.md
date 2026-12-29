@@ -146,8 +146,8 @@ DELETE /admin-gudang/products/{productId}
   gudang luar sendiri).
 - POST menambahkan barang katalog yang belum ada di gudang itu
   (422 `PRODUCT_ALREADY_IN_STOCK_LOCATION` bila sudah ada; pakai
-  PATCH). PATCH mengeset qty absolut. DELETE membuang baris stok
-  lokasi itu.
+  PATCH). PATCH mengeset qty absolut naik/tetap. DELETE membuang
+  baris stok kosong lokasi itu.
 - **Semantiknya pindahan dari store, bukan stok baru:** POST qty N
   dan PATCH naik mengambil selisih dari stok tersedia store (fisik
   − reservasi − hold; store 300 + tambah 5 → store 295, gudang luar
@@ -155,12 +155,22 @@ DELETE /admin-gudang/products/{productId}
   422 `INSUFFICIENT_AVAILABLE_STOCK` (detail
   `available_pieces`/`requested_pieces`/dll.) — tampilkan pesan
   bahwa stok store tidak cukup, jangan tawarkan tambah stok baru.
-  PATCH turun mengembalikan selisih ke store; DELETE mengembalikan
-  seluruh qty ke store. Response POST/PATCH menyertakan
-  `quantity_before/after`, `store_quantity_before/after`,
-  `transfer_id`; DELETE menyertakan
-  `returned_to_store_quantity_pieces` + `store_quantity_before/after`
-  + `transfer_id`. Riwayatnya muncul sebagai **satu event**
+  PATCH turun dan DELETE baris ber-qty **ditolak 422
+  `WAREHOUSE_TRANSFER_APPROVAL_REQUIRED`** (detail
+  `requested_pieces` = selisih/qty penuh, `quantity_before/after`,
+  `transfer_request_endpoint`) tanpa menggerakkan stok: keduanya
+  harus menjadi pengajuan pindah ke store yang disetujui admin
+  utama (frontend mengarahkan edit turun sebesar selisih dan
+  hapus baris sebesar qty penuh ke pengajuan itu, bukan memanggil
+  endpoint ini; bila tetap terpanggil/menabrak perubahan qty di
+  server, tampilkan pesan penolakannya apa adanya). DELETE
+  langsung hanya baris kosong qty 0. Response POST/PATCH
+  menyertakan `quantity_before/after`,
+  `store_quantity_before/after`, `transfer_id`; DELETE baris
+  kosong menyertakan `removed_quantity_pieces: 0`,
+  `returned_to_store_quantity_pieces: 0` +
+  `store_quantity_before/after` (sama) + `transfer_id: null`.
+  Riwayatnya muncul sebagai **satu event**
   `type: transfer` berlabel `Transfer stok` (pasangan ledger
   `transfer_out`/`transfer_in` digabung; lihat kontrak event
   riwayat di `docs/api-contract.md`).
@@ -309,9 +319,34 @@ barang meski masih ada stok dan riwayat transaksi:
   `private-store.{storeId}.checklists.updates` dan
   `private-store.{storeId}.checklists.order.{orderId}`; payload
   ringkasan grup lokasi tanpa `can_mutate`.
-- Transfer admin utama: `GET/POST /admin/inventory/transfers`
-  (`product_id`, `to_stock_location_id`, `quantity_pieces`,
-  `reason`, `idempotency_key?`).
+- Transfer admin utama dua arah: `GET/POST
+  /admin/inventory/transfers` (`product_id`,
+  `to_stock_location_id` = id gudang luar yang terlibat,
+  `quantity_pieces`, `direction?`
+  `store_to_warehouse` (default bila absen) /
+  `warehouse_to_store` untuk menarik stok gudang luar kembali ke
+  store, `reason`, `idempotency_key?`). Respons transfer memuat
+  `direction` + from/to sesuai arah sebenarnya; qty dibatasi stok
+  tersedia lokasi asal (fisik − reservasi − hold), total tetap.
+- Permintaan pindah stok gudang luar -> store: admin_gudang
+  `POST /warehouse-transfer-requests` (`product_id`,
+  `quantity_pieces`, `reason?`; gudang asal dari ikatan server,
+  stok belum bergerak selagi `pending`, melebihi stok tersedia
+  asal `422 INSUFFICIENT_AVAILABLE_STOCK`), daftar
+  `GET /warehouse-transfer-requests?status?` (`data` array;
+  admin_gudang hanya gudangnya, admin utama semua tokonya),
+  admin utama `POST /admin/warehouse-transfer-requests/{id}/approve`
+  (stok bergerak atomik, total tetap; stok tidak lagi cukup `422`
+  dan tetap `pending`) atau `.../{id}/reject` (`reason?`, stok
+  tidak bergerak). Sudah ditinjau tidak bisa ditinjau lagi `422
+  WAREHOUSE_TRANSFER_REQUEST_NOT_PENDING`. Bentuk permintaan:
+  `{id, product_id, product_name, product_code,
+  from_stock_location_id, from_location_name,
+  to_stock_location_id, to_location_name, quantity_pieces, reason,
+  status, requested_by{id,name,username}, reviewed_by, reviewed_at,
+  created_at}` di `data` (salinan di `data.request`). Notifikasi:
+  admin utama `warehouse_transfer_request.created`, pengaju
+  `warehouse_transfer_request.approved`/`rejected`.
 - Riwayat: `GET /admin/inventory/movements` (admin, filter
   lokasi/item/tipe/referensi/tanggal) dan
   `GET /admin-gudang/stock-movements` (hanya gudang terikat),
@@ -320,6 +355,10 @@ barang meski masih ada stok dan riwayat transaksi:
   `from_location`/`to_location` (`{id,type,name,label}`),
   `from_balance_before/after`, `to_balance_before/after`,
   `total_before/after`, `actor{id,name,username}`,
-  `occurred_at`, `transfer_id`/`reference{...}`; semua tipe
+  `occurred_at`, `transfer_id`/`reference{...}`,
+  `transfer_direction` (`store_to_warehouse`/
+  `warehouse_to_store`) dan `narrative` kalimat manusia siap
+  tampil (siapa memindahkan berapa dari mana ke mana, sisa tiap
+  lokasi, tanggal + jam WIB); semua tipe
   ber-`label` Bahasa Indonesia. Kontrak persis di
   `docs/api-contract.md` bagian Riwayat pergerakan stok.
