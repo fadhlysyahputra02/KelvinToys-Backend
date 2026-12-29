@@ -777,6 +777,52 @@ akses karyawan hanya `sales` dan/atau `admin_gudang`.
   (`stock_transfer.received` / `stock_transfer.pulled_back`).
   Aturan admin_gudang tidak berubah: endpoint ini tetap khusus
   administrator, admin_gudang tetap add/edit/hapus qty gudangnya.
+- **Permintaan pindah stok gudang luar -> store (admin_gudang,
+  disetujui admin utama):** `POST /api/v1/warehouse-transfer-requests`
+  (akses admin_gudang saja) dengan `product_id`, `quantity_pieces`
+  (>0), `reason?` (maks 500); gudang asal ditentukan server dari
+  ikatan admin_gudang (field lokasi di body diabaikan), tujuan
+  lokasi store toko yang sama, **stok belum bergerak** selagi
+  `pending`. Qty tidak boleh melebihi stok tersedia gudang asal
+  (fisik − reservasi − hold) saat diajukan, gagal `422
+  INSUFFICIENT_AVAILABLE_STOCK` (details sama seperti transfer
+  langsung, `direction: warehouse_to_store`); belum terikat gudang
+  luar aktif `403 ADMIN_GUDANG_LOCATION_REQUIRED`, barang toko lain
+  `404`. Respons `201`: `data` adalah permintaan itu sendiri
+  `{id, product_id, product_name, product_code,
+  from_stock_location_id, from_location_name,
+  to_stock_location_id, to_location_name, quantity_pieces, reason,
+  status: pending|approved|rejected,
+  requested_by{id,name,username},
+  reviewed_by: null|{id,name,username}, reviewed_at: null|ISO,
+  created_at: ISO}` (salinan yang sama di `data.request`; tambahan
+  `from/to_location_label`, `review_reason`, `stock_transfer_id`).
+  `GET /api/v1/warehouse-transfer-requests?status?` mengembalikan
+  `data` berupa **array** permintaan bentuk yang sama, urut terbaru:
+  admin_gudang hanya permintaan gudang luar tugasnya, admin utama
+  semua permintaan tokonya. Admin utama menerima notifikasi
+  `warehouse_transfer_request.created` saat permintaan baru.
+  `POST /api/v1/admin/warehouse-transfer-requests/{id}/approve`
+  (admin utama saja): stok tersedia asal dicek ulang lalu stok
+  bergerak atomik gudang luar -> store, total tetap, status
+  `approved`, `reviewed_by/at` terisi, `stock_transfer_id` menunjuk
+  transfernya; stok tidak lagi cukup `422
+  INSUFFICIENT_AVAILABLE_STOCK` dan permintaan **tetap pending**.
+  `POST /api/v1/admin/warehouse-transfer-requests/{id}/reject`
+  (admin utama saja, body `reason?` tersimpan sebagai
+  `review_reason`): stok tidak bergerak, status `rejected`.
+  Permintaan yang sudah ditinjau tidak bisa ditinjau lagi (double
+  approve/reject, approve sesudah reject, dan sebaliknya) `422
+  WAREHOUSE_TRANSFER_REQUEST_NOT_PENDING` dengan details `status`;
+  permintaan toko lain `404`. Pengaju menerima notifikasi
+  `warehouse_transfer_request.approved` /
+  `warehouse_transfer_request.rejected`. Riwayat: persetujuan tampil
+  sebagai event transfer biasa dengan `warehouse_transfer_request_id`
+  + `requested_by`/`reviewed_by` dan `narrative` menyebut pengaju +
+  penyetuju; penolakan tampil sebagai event
+  `type: warehouse_transfer_rejected` (label `Permintaan transfer
+  ditolak`, `quantity_delta: 0`) dengan narasi penolakan + sisa
+  kedua lokasi + alasan penolakan.
 - **Riwayat pergerakan stok:** admin utama
   `GET /api/v1/admin/inventory/movements`, admin_gudang
   `GET /api/v1/admin-gudang/stock-movements` (dipaksa hanya gudang
@@ -806,7 +852,7 @@ akses karyawan hanya `sales` dan/atau `admin_gudang`.
   untuk event transfer dua arah: "{aktor} memindahkan {qty} pcs
   {barang} ({kode}) dari {asal} ke {tujuan}. Sisa {asal}: {x} pcs;
   sisa {tujuan}: {y} pcs. {tanggal} pukul {jam} WIB." dengan
-  tanggal/jam Asia/Jakarta; `null` untuk event bukan transfer),
+  tanggal/jam Asia/Jakarta; `null` untuk event lain),
   `product{id,item_code,name}` (snapshot bila barang terhapus) +
   `item_code_snapshot`/`product_name_snapshot`,
   `stock_bucket` + `stock_bucket_label`,

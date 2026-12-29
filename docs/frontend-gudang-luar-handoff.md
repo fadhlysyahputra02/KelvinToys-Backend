@@ -318,6 +318,25 @@ barang meski masih ada stok dan riwayat transaksi:
   store, `reason`, `idempotency_key?`). Respons transfer memuat
   `direction` + from/to sesuai arah sebenarnya; qty dibatasi stok
   tersedia lokasi asal (fisik − reservasi − hold), total tetap.
+- Permintaan pindah stok gudang luar -> store: admin_gudang
+  `POST /warehouse-transfer-requests` (`product_id`,
+  `quantity_pieces`, `reason?`; gudang asal dari ikatan server,
+  stok belum bergerak selagi `pending`, melebihi stok tersedia
+  asal `422 INSUFFICIENT_AVAILABLE_STOCK`), daftar
+  `GET /warehouse-transfer-requests?status?` (`data` array;
+  admin_gudang hanya gudangnya, admin utama semua tokonya),
+  admin utama `POST /admin/warehouse-transfer-requests/{id}/approve`
+  (stok bergerak atomik, total tetap; stok tidak lagi cukup `422`
+  dan tetap `pending`) atau `.../{id}/reject` (`reason?`, stok
+  tidak bergerak). Sudah ditinjau tidak bisa ditinjau lagi `422
+  WAREHOUSE_TRANSFER_REQUEST_NOT_PENDING`. Bentuk permintaan:
+  `{id, product_id, product_name, product_code,
+  from_stock_location_id, from_location_name,
+  to_stock_location_id, to_location_name, quantity_pieces, reason,
+  status, requested_by{id,name,username}, reviewed_by, reviewed_at,
+  created_at}` di `data` (salinan di `data.request`). Notifikasi:
+  admin utama `warehouse_transfer_request.created`, pengaju
+  `warehouse_transfer_request.approved`/`rejected`.
 - Riwayat: `GET /admin/inventory/movements` (admin, filter
   lokasi/item/tipe/referensi/tanggal) dan
   `GET /admin-gudang/stock-movements` (hanya gudang terikat),
