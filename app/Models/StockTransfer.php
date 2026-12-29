@@ -8,7 +8,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
 /**
  * Transfer stok antar lokasi di dalam satu store: transfer admin
- * utama (store -> gudang luar) dan tambah/edit/hapus qty
+ * utama dua arah (store <-> gudang luar) dan tambah/edit/hapus qty
  * admin_gudang (store <-> gudang luarnya; stok gudang luar adalah
  * pindahan dari store, bukan stok baru). Atomik: qty fisik asal berkurang dan
  * tujuan bertambah dalam transaksi yang sama, tidak melebihi stok
@@ -18,6 +18,18 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
 class StockTransfer extends Model
 {
     use BelongsToStore;
+
+    /** Arah transfer admin utama: lokasi store -> gudang luar (perilaku lama/default). */
+    public const DIRECTION_STORE_TO_WAREHOUSE = 'store_to_warehouse';
+
+    /** Arah transfer admin utama: gudang luar -> lokasi store (tarik/turunkan stok). */
+    public const DIRECTION_WAREHOUSE_TO_STORE = 'warehouse_to_store';
+
+    /** @var list<string> */
+    public const DIRECTIONS = [
+        self::DIRECTION_STORE_TO_WAREHOUSE,
+        self::DIRECTION_WAREHOUSE_TO_STORE,
+    ];
 
     protected $fillable = [
         'store_id',
@@ -74,6 +86,29 @@ class StockTransfer extends Model
     }
 
     /**
+     * Arah transfer diturunkan dari tipe lokasi asal/tujuan:
+     * store -> external = store_to_warehouse, external -> store =
+     * warehouse_to_store. Null bila relasi lokasi belum dimuat atau
+     * kombinasinya di luar dua arah itu.
+     */
+    public function direction(): ?string
+    {
+        $from = $this->relationLoaded('fromStockLocation') ? $this->fromStockLocation : null;
+        $to = $this->relationLoaded('toStockLocation') ? $this->toStockLocation : null;
+        if ($from === null || $to === null) {
+            return null;
+        }
+        if ($from->isStore() && $to->isExternal()) {
+            return self::DIRECTION_STORE_TO_WAREHOUSE;
+        }
+        if ($from->isExternal() && $to->isStore()) {
+            return self::DIRECTION_WAREHOUSE_TO_STORE;
+        }
+
+        return null;
+    }
+
+    /**
      * @return array<string, mixed>
      */
     public function toApiArray(): array
@@ -96,6 +131,7 @@ class StockTransfer extends Model
             'to_stock_location' => $this->relationLoaded('toStockLocation') && $this->toStockLocation
                 ? $this->toStockLocation->toApiArray()
                 : ['id' => (int) $this->to_stock_location_id],
+            'direction' => $this->direction(),
             'quantity_pieces' => (int) $this->quantity_pieces,
             'from_balance_before' => (int) $this->from_balance_before,
             'from_balance_after' => (int) $this->from_balance_after,

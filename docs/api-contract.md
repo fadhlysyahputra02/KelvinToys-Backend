@@ -747,15 +747,36 @@ akses karyawan hanya `sales` dan/atau `admin_gudang`.
   penerimaan admin utama (`initial-stock`/`restock`, boleh diarahkan
   ke gudang luar sebagai stok supplier baru berbiaya) atau koreksi
   opname admin utama — bukan lewat admin_gudang.
-- **Transfer store → gudang luar (admin utama):**
-  `GET /api/v1/admin/inventory/transfers`,
+- **Transfer dua arah store <-> gudang luar (admin utama):**
+  `GET /api/v1/admin/inventory/transfers` (filter `product_id`,
+  `to_stock_location_id`, `direction`, `date_from`, `date_to`,
+  `per_page`),
   `POST /api/v1/admin/inventory/transfers` dengan `product_id`,
-  `to_stock_location_id` (gudang luar aktif store sendiri),
-  `quantity_pieces` (>0, tidak melebihi stok tersedia store),
-  `reason` wajib, `idempotency_key?` (8–128 karakter; replay payload
-  sama mengembalikan transfer yang sama `idempotent_replay: true`,
-  payload beda `409 IDEMPOTENCY_CONFLICT`). Atomik: store berkurang,
-  gudang luar bertambah, agregat tidak berubah.
+  `to_stock_location_id` (id **gudang luar aktif store sendiri yang
+  terlibat**; field lama dipertahankan apa adanya),
+  `quantity_pieces` (>0), `direction?`
+  (`store_to_warehouse` = store -> gudang luar, **default bila
+  absen** sehingga request lama tidak berubah;
+  `warehouse_to_store` = gudang luar -> store, menarik/menurunkan
+  stok kembali ke store), `reason` wajib, `idempotency_key?`
+  (8–128 karakter; replay payload sama termasuk direction
+  mengembalikan transfer yang sama `idempotent_replay: true`,
+  payload beda termasuk arah dibalik `409 IDEMPOTENCY_CONFLICT`).
+  Atomik satu transaksi: qty fisik asal berkurang, tujuan
+  bertambah, agregat tidak berubah; qty tidak boleh melebihi stok
+  **tersedia lokasi asal** (fisik − reservasi pesanan − hold draft
+  lokasi itu), gagal `422 INSUFFICIENT_AVAILABLE_STOCK` dengan
+  details `direction`, `from/to_stock_location_id`,
+  `physical/reserved/held/available/requested_pieces`. Gudang luar
+  toko lain/nonaktif `422 STOCK_LOCATION_INVALID`, barang toko lain
+  `404`. Respons `data.transfer` memuat `direction` +
+  `from/to_stock_location_id`/`from/to_stock_location` sesuai arah
+  sebenarnya (arah balik: from = gudang luar, to = store) dan
+  `from/to_balance_before/after`. Admin gudang gudang luar yang
+  terlibat menerima notifikasi dua arah
+  (`stock_transfer.received` / `stock_transfer.pulled_back`).
+  Aturan admin_gudang tidak berubah: endpoint ini tetap khusus
+  administrator, admin_gudang tetap add/edit/hapus qty gudangnya.
 - **Riwayat pergerakan stok:** admin utama
   `GET /api/v1/admin/inventory/movements`, admin_gudang
   `GET /api/v1/admin-gudang/stock-movements` (dipaksa hanya gudang
@@ -778,7 +799,14 @@ akses karyawan hanya `sales` dan/atau `admin_gudang`.
   `quantity` (positif), `quantity_delta` (bertanda; transfer tanpa
   filter lokasi = 0 karena total tetap, dengan filter lokasi =
   -qty di asal / +qty di tujuan), `quantity_delta_for_location`,
-  `direction` (`in`/`out`/`none`; transfer tanpa filter = `null`),
+  `direction` (`in`/`out`/`none` relatif lokasi filter; transfer
+  tanpa filter = `null`), `transfer_direction`
+  (`store_to_warehouse`/`warehouse_to_store` untuk event transfer,
+  `null` selainnya), `narrative` (kalimat manusia siap tampil
+  untuk event transfer dua arah: "{aktor} memindahkan {qty} pcs
+  {barang} ({kode}) dari {asal} ke {tujuan}. Sisa {asal}: {x} pcs;
+  sisa {tujuan}: {y} pcs. {tanggal} pukul {jam} WIB." dengan
+  tanggal/jam Asia/Jakarta; `null` untuk event bukan transfer),
   `product{id,item_code,name}` (snapshot bila barang terhapus) +
   `item_code_snapshot`/`product_name_snapshot`,
   `stock_bucket` + `stock_bucket_label`,

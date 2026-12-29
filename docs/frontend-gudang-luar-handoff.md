@@ -309,9 +309,15 @@ barang meski masih ada stok dan riwayat transaksi:
   `private-store.{storeId}.checklists.updates` dan
   `private-store.{storeId}.checklists.order.{orderId}`; payload
   ringkasan grup lokasi tanpa `can_mutate`.
-- Transfer admin utama: `GET/POST /admin/inventory/transfers`
-  (`product_id`, `to_stock_location_id`, `quantity_pieces`,
-  `reason`, `idempotency_key?`).
+- Transfer admin utama dua arah: `GET/POST
+  /admin/inventory/transfers` (`product_id`,
+  `to_stock_location_id` = id gudang luar yang terlibat,
+  `quantity_pieces`, `direction?`
+  `store_to_warehouse` (default bila absen) /
+  `warehouse_to_store` untuk menarik stok gudang luar kembali ke
+  store, `reason`, `idempotency_key?`). Respons transfer memuat
+  `direction` + from/to sesuai arah sebenarnya; qty dibatasi stok
+  tersedia lokasi asal (fisik − reservasi − hold), total tetap.
 - Riwayat: `GET /admin/inventory/movements` (admin, filter
   lokasi/item/tipe/referensi/tanggal) dan
   `GET /admin-gudang/stock-movements` (hanya gudang terikat),
@@ -320,6 +326,10 @@ barang meski masih ada stok dan riwayat transaksi:
   `from_location`/`to_location` (`{id,type,name,label}`),
   `from_balance_before/after`, `to_balance_before/after`,
   `total_before/after`, `actor{id,name,username}`,
-  `occurred_at`, `transfer_id`/`reference{...}`; semua tipe
+  `occurred_at`, `transfer_id`/`reference{...}`,
+  `transfer_direction` (`store_to_warehouse`/
+  `warehouse_to_store`) dan `narrative` kalimat manusia siap
+  tampil (siapa memindahkan berapa dari mana ke mana, sisa tiap
+  lokasi, tanggal + jam WIB); semua tipe
   ber-`label` Bahasa Indonesia. Kontrak persis di
   `docs/api-contract.md` bagian Riwayat pergerakan stok.

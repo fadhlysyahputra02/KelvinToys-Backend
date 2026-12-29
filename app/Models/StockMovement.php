@@ -3,6 +3,7 @@
 namespace App\Models;
 
 use App\Models\Concerns\BelongsToStore;
+use Carbon\CarbonInterface;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
@@ -247,7 +248,12 @@ class StockMovement extends Model
      * stock_location/from_stock_location/to_stock_location,
      * reference_type/id, actor, notes, created_at); field baru:
      * event_id, movement_ids, type, label, quantity, direction,
-     * quantity_delta_for_location, from_location/to_location/location,
+     * quantity_delta_for_location, transfer_direction
+     * (store_to_warehouse/warehouse_to_store, null bukan transfer),
+     * narrative (kalimat manusia siap tampil untuk event transfer:
+     * siapa memindahkan berapa dari mana ke mana, sisa tiap lokasi,
+     * tanggal + jam WIB; null bukan transfer),
+     * from_location/to_location/location,
      * from_balance_before/after, to_balance_before/after,
      * total_before/after, stock_bucket_label, reference{...},
      * transfer_id/order_id/checklist_id/dll, occurred_at.
@@ -367,6 +373,28 @@ class StockMovement extends Model
         $actor = $this->relationLoaded('actor') ? $this->actor : null;
         $occurredAt = ($out ?? $this)->created_at?->toIso8601String();
 
+        $transferDirection = null;
+        if ($isTransfer && $fromLocation !== null && $toLocation !== null) {
+            $transferDirection = $fromLocation->isStore() && $toLocation->isExternal()
+                ? StockTransfer::DIRECTION_STORE_TO_WAREHOUSE
+                : ($fromLocation->isExternal() && $toLocation->isStore()
+                    ? StockTransfer::DIRECTION_WAREHOUSE_TO_STORE
+                    : null);
+        }
+        $narrative = $isTransfer
+            ? $this->transferNarrative(
+                actorName: $actor?->name ?? $actor?->username,
+                quantity: $quantity,
+                productName: $product?->name ?? $this->product_name_snapshot,
+                itemCode: $product?->item_code ?? $this->item_code_snapshot,
+                fromLocation: $fromLocation,
+                toLocation: $toLocation,
+                fromBalanceAfter: $fromBalanceAfter !== null ? (int) $fromBalanceAfter : null,
+                toBalanceAfter: $toBalanceAfter !== null ? (int) $toBalanceAfter : null,
+                occurredAt: ($out ?? $this)->created_at,
+            )
+            : null;
+
         return [
             'id' => (int) ($out ?? $this)->id,
             'event_id' => $isTransfer && $referenceType === 'stock_transfer' && $referenceId
@@ -390,6 +418,8 @@ class StockMovement extends Model
             'quantity_delta' => $quantityDelta,
             'quantity_delta_for_location' => $quantityDeltaForLocation,
             'direction' => $direction,
+            'transfer_direction' => $transferDirection,
+            'narrative' => $narrative,
             'product_id' => $this->product_id !== null ? (int) $this->product_id : null,
             'product' => [
                 'id' => $this->product_id !== null ? (int) $this->product_id : null,
@@ -441,6 +471,47 @@ class StockMovement extends Model
             'occurred_at' => $occurredAt,
             'created_at' => $occurredAt,
         ];
+    }
+
+    /**
+     * Kalimat riwayat transfer siap tampil, dua arah sama bentuknya:
+     * "{aktor} memindahkan {qty} pcs {barang} ({kode}) dari {asal}
+     * ke {tujuan}. Sisa {asal}: {x} pcs; sisa {tujuan}: {y} pcs.
+     * {tanggal} pukul {jam} WIB."
+     * Tanggal/jam selalu Asia/Jakarta (WIB) walau created_at UTC.
+     */
+    private function transferNarrative(
+        ?string $actorName,
+        int $quantity,
+        ?string $productName,
+        ?string $itemCode,
+        ?StockLocation $fromLocation,
+        ?StockLocation $toLocation,
+        ?int $fromBalanceAfter,
+        ?int $toBalanceAfter,
+        ?CarbonInterface $occurredAt = null,
+    ): string {
+        $actorLabel = $actorName !== null && trim($actorName) !== '' ? trim($actorName) : 'Pengguna';
+        $productLabel = $productName !== null && trim($productName) !== '' ? trim($productName) : 'barang';
+        if ($itemCode !== null && trim($itemCode) !== '') {
+            $productLabel .= ' ('.trim($itemCode).')';
+        }
+        $fromLabel = $fromLocation?->label() ?? 'lokasi asal';
+        $toLabel = $toLocation?->label() ?? 'lokasi tujuan';
+
+        $sentence = "{$actorLabel} memindahkan {$quantity} pcs {$productLabel} "
+            ."dari {$fromLabel} ke {$toLabel}.";
+        if ($fromBalanceAfter !== null && $toBalanceAfter !== null) {
+            $sentence .= " Sisa {$fromLabel}: {$fromBalanceAfter} pcs; "
+                ."sisa {$toLabel}: {$toBalanceAfter} pcs.";
+        }
+        if ($occurredAt !== null) {
+            $jakarta = $occurredAt->copy()->setTimezone('Asia/Jakarta');
+            $sentence .= ' '.$jakarta->translatedFormat('j F Y')
+                .' pukul '.$jakarta->format('H.i').' WIB.';
+        }
+
+        return $sentence;
     }
 
     public static function labelForReferenceType(string $referenceType): string

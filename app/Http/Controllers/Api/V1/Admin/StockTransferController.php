@@ -10,11 +10,24 @@ use App\Support\ApiResponse;
 use App\Support\BusinessDateFilter;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Validation\Rule;
 
 /**
- * Transfer stok lokasi store -> gudang luar oleh admin utama.
- * Atomik, tidak melebihi stok tersedia store, tercatat di
+ * Transfer stok dua arah lokasi store <-> gudang luar oleh admin
+ * utama. Atomik, tidak melebihi stok tersedia lokasi asal (fisik -
+ * reservasi - hold), total agregat tetap, tercatat di
  * stock_transfers + stock_movements (transfer_out/transfer_in).
+ *
+ * Kontrak POST /api/v1/admin/inventory/transfers:
+ * - product_id, quantity_pieces (>0), reason wajib,
+ *   idempotency_key? seperti sebelumnya;
+ * - to_stock_location_id tetap field gudang lama: id GUDANG LUAR
+ *   aktif milik toko sendiri yang terlibat;
+ * - direction? store_to_warehouse (default bila absen, perilaku
+ *   lama: store -> gudang luar) atau warehouse_to_store (gudang
+ *   luar -> store, tarik/turunkan stok).
+ * Respons transfer memuat direction + from/to_stock_location_id
+ * sesuai arah sebenarnya.
  */
 class StockTransferController extends Controller
 {
@@ -28,6 +41,7 @@ class StockTransferController extends Controller
             'per_page' => ['nullable', 'integer', 'min:1', 'max:100'],
             'product_id' => ['nullable', 'integer', 'min:1'],
             'to_stock_location_id' => ['nullable', 'integer', 'min:1'],
+            'direction' => ['nullable', 'string', Rule::in(StockTransfer::DIRECTIONS)],
             'date_from' => ['nullable', 'date'],
             'date_to' => ['nullable', 'date'],
         ]);
@@ -41,6 +55,14 @@ class StockTransferController extends Controller
         }
         if (! empty($validated['to_stock_location_id'])) {
             $query->where('to_stock_location_id', (int) $validated['to_stock_location_id']);
+        }
+        if (! empty($validated['direction'])) {
+            // Arah diturunkan dari tipe lokasi asal/tujuan.
+            [$fromType, $toType] = $validated['direction'] === StockTransfer::DIRECTION_WAREHOUSE_TO_STORE
+                ? ['external', 'store']
+                : ['store', 'external'];
+            $query->whereHas('fromStockLocation', fn ($q) => $q->withoutGlobalScopes()->where('type', $fromType))
+                ->whereHas('toStockLocation', fn ($q) => $q->withoutGlobalScopes()->where('type', $toType));
         }
         // Tanggal bisnis Asia/Jakarta -> rentang UTC, bukan whereDate()
         // yang bergantung zona sesi database (lihat BusinessDateFilter).
@@ -67,6 +89,7 @@ class StockTransferController extends Controller
             'product_id' => ['required', 'integer', 'min:1'],
             'to_stock_location_id' => ['required', 'integer', 'min:1'],
             'quantity_pieces' => ['required', 'integer', 'min:1', 'max:100000000'],
+            'direction' => ['nullable', 'string', Rule::in(StockTransfer::DIRECTIONS)],
             'reason' => ['required', 'string', 'min:3', 'max:500'],
             'idempotency_key' => ['nullable', 'string', 'min:8', 'max:128'],
         ]);
@@ -85,6 +108,7 @@ class StockTransferController extends Controller
                 : null,
             ipAddress: $request->ip(),
             userAgent: $request->userAgent(),
+            direction: $validated['direction'] ?? StockTransfer::DIRECTION_STORE_TO_WAREHOUSE,
         );
 
         if (! empty($result['error'])) {
