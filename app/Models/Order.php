@@ -7,10 +7,11 @@ use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\Relations\HasOne;
+use Illuminate\Database\Eloquent\SoftDeletes;
 
 class Order extends Model
 {
-    use BelongsToStore;
+    use BelongsToStore, SoftDeletes;
 
     public const STATUS_DRAFT = 'draft';
 
@@ -45,6 +46,7 @@ class Order extends Model
         'cancelled_by',
         'finalized_at',
         'finalized_by',
+        'deleted_by',
     ];
 
     protected function casts(): array
@@ -59,6 +61,7 @@ class Order extends Model
             'last_revised_at' => 'datetime',
             'cancelled_at' => 'datetime',
             'finalized_at' => 'datetime',
+            'deleted_at' => 'datetime',
         ];
     }
 
