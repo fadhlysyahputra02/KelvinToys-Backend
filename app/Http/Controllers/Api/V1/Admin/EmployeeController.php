@@ -10,11 +10,14 @@ use App\Services\AppNotificationService;
 use App\Services\SalesLoginLockService;
 use App\Support\ApiResponse;
 use App\Support\UserAccountHistory;
+use App\Support\UsernameTaken;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\QueryException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
+use Illuminate\Validation\ValidationException;
 
 /**
  * Pengelolaan akun karyawan multi-akses oleh admin utama toko yang
@@ -111,15 +114,23 @@ class EmployeeController extends Controller
 
     public function store(Request $request): JsonResponse
     {
-        $validated = $request->validate([
-            'name' => ['required', 'string', 'max:255'],
-            'username' => ['required', 'string', 'alpha_dash', 'min:3', 'max:64', Rule::unique('users', 'username')],
-            'password' => ['required', 'string', 'min:8', 'max:128'],
-            'accesses' => ['required', 'array', 'min:1'],
-            'accesses.*' => ['string', Rule::in(User::EMPLOYEE_ACCESSES)],
-            'stock_location_id' => ['nullable', 'integer', 'min:1'],
-            'is_active' => ['nullable', 'boolean'],
-        ]);
+        try {
+            $validated = $request->validate([
+                'name' => ['required', 'string', 'max:255'],
+                'username' => ['required', 'string', 'alpha_dash', 'min:3', 'max:64', Rule::unique('users', 'username')],
+                'password' => ['required', 'string', 'min:8', 'max:128'],
+                'accesses' => ['required', 'array', 'min:1'],
+                'accesses.*' => ['string', Rule::in(User::EMPLOYEE_ACCESSES)],
+                'stock_location_id' => ['nullable', 'integer', 'min:1'],
+                'is_active' => ['nullable', 'boolean'],
+            ]);
+        } catch (ValidationException $e) {
+            // Username duplikat (unik global) diberi kode spesifik
+            // agar frontend menampilkan keterangan yang jelas.
+            throw_if(($response = UsernameTaken::fromValidationException($e)) === null, $e);
+
+            return $response;
+        }
 
         /** @var User $actor */
         $actor = $request->user();
@@ -134,46 +145,57 @@ class EmployeeController extends Controller
             return $locationError;
         }
 
-        $employee = DB::transaction(function () use ($validated, $actor, $request, $accesses, $stockLocationId): User {
-            $user = new User;
-            $user->store_id = $actor->store_id;
-            $user->name = $validated['name'];
-            $user->username = $validated['username'];
-            $user->password = $validated['password'];
-            $user->role = User::primaryRoleFor($accesses);
-            $user->stock_location_id = $stockLocationId;
-            $user->is_active = array_key_exists('is_active', $validated) && $validated['is_active'] !== null
-                ? (bool) $validated['is_active']
-                : true;
-            $user->auth_version = 1;
-            $user->save();
+        try {
+            $employee = DB::transaction(function () use ($validated, $actor, $request, $accesses, $stockLocationId): User {
+                $user = new User;
+                $user->store_id = $actor->store_id;
+                $user->name = $validated['name'];
+                $user->username = $validated['username'];
+                $user->password = $validated['password'];
+                $user->role = User::primaryRoleFor($accesses);
+                $user->stock_location_id = $stockLocationId;
+                $user->is_active = array_key_exists('is_active', $validated) && $validated['is_active'] !== null
+                    ? (bool) $validated['is_active']
+                    : true;
+                $user->auth_version = 1;
+                $user->save();
 
-            $user->syncAccesses($accesses, $stockLocationId);
+                $user->syncAccesses($accesses, $stockLocationId);
 
-            AuditLog::query()->create([
-                'actor_id' => $actor->id,
-                'target_id' => $user->id,
-                'action' => 'employee.created',
-                'changes' => [
-                    'after' => $this->snapshot($user),
-                ],
-                'ip_address' => $request->ip(),
-                'user_agent' => $request->userAgent(),
-            ]);
+                AuditLog::query()->create([
+                    'actor_id' => $actor->id,
+                    'target_id' => $user->id,
+                    'action' => 'employee.created',
+                    'changes' => [
+                        'after' => $this->snapshot($user),
+                    ],
+                    'ip_address' => $request->ip(),
+                    'user_agent' => $request->userAgent(),
+                ]);
 
-            $this->notifications->notifyAdmins(
-                storeId: (int) $actor->store_id,
-                exceptUserId: (int) $actor->id,
-                type: 'employee_account.created',
-                title: 'Akun karyawan baru dibuat',
-                body: "Akun karyawan {$user->name} ({$user->username}) dibuat oleh {$actor->name}.",
-                targetType: 'user',
-                targetId: (int) $user->id,
-                dedupeKey: "employee_account:{$user->id}:created",
-            );
+                $this->notifications->notifyAdmins(
+                    storeId: (int) $actor->store_id,
+                    exceptUserId: (int) $actor->id,
+                    type: 'employee_account.created',
+                    title: 'Akun karyawan baru dibuat',
+                    body: "Akun karyawan {$user->name} ({$user->username}) dibuat oleh {$actor->name}.",
+                    targetType: 'user',
+                    targetId: (int) $user->id,
+                    dedupeKey: "employee_account:{$user->id}:created",
+                );
 
-            return $user;
-        });
+                return $user;
+            });
+        } catch (QueryException $e) {
+            // Balapan request bersamaan: constraint unique username
+            // di database tetap diterjemahkan ke respons yang sama,
+            // bukan error database mentah.
+            if (! UsernameTaken::isDatabaseViolation($e)) {
+                throw $e;
+            }
+
+            return UsernameTaken::response();
+        }
 
         return ApiResponse::success([
             'user' => $employee->toApiArray(),
@@ -189,17 +211,26 @@ class EmployeeController extends Controller
         // administrator selalu 404, apa pun isi payload-nya.
         $existing = $this->employeeQuery($actor)->findOrFail($id);
 
-        $validated = $request->validate([
-            'name' => ['sometimes', 'string', 'max:255'],
-            'username' => [
-                'sometimes', 'string', 'alpha_dash', 'min:3', 'max:64',
-                Rule::unique('users', 'username')->ignore($existing->id),
-            ],
-            'accesses' => ['sometimes', 'array', 'min:1'],
-            'accesses.*' => ['string', Rule::in(User::EMPLOYEE_ACCESSES)],
-            'stock_location_id' => ['sometimes', 'nullable', 'integer', 'min:1'],
-            'is_active' => ['sometimes', 'boolean'],
-        ]);
+        try {
+            $validated = $request->validate([
+                'name' => ['sometimes', 'string', 'max:255'],
+                'username' => [
+                    'sometimes', 'string', 'alpha_dash', 'min:3', 'max:64',
+                    // Abaikan akun ini sendiri: edit tanpa ganti
+                    // username tetap lolos; username milik user lain
+                    // (toko mana pun) ditolak USERNAME_TAKEN.
+                    Rule::unique('users', 'username')->ignore($existing->id),
+                ],
+                'accesses' => ['sometimes', 'array', 'min:1'],
+                'accesses.*' => ['string', Rule::in(User::EMPLOYEE_ACCESSES)],
+                'stock_location_id' => ['sometimes', 'nullable', 'integer', 'min:1'],
+                'is_active' => ['sometimes', 'boolean'],
+            ]);
+        } catch (ValidationException $e) {
+            throw_if(($response = UsernameTaken::fromValidationException($e)) === null, $e);
+
+            return $response;
+        }
 
         $accessesProvided = array_key_exists('accesses', $validated);
         $locationProvided = array_key_exists('stock_location_id', $validated);
@@ -226,63 +257,71 @@ class EmployeeController extends Controller
             }
         }
 
-        $employee = DB::transaction(function () use ($id, $validated, $actor, $request, $finalAccesses, $finalLocationId): User {
-            $user = $this->employeeQuery($actor)->lockForUpdate()->findOrFail($id);
-            $before = $this->snapshot($user);
-            $wasActive = (bool) $user->is_active;
+        try {
+            $employee = DB::transaction(function () use ($id, $validated, $actor, $request, $finalAccesses, $finalLocationId): User {
+                $user = $this->employeeQuery($actor)->lockForUpdate()->findOrFail($id);
+                $before = $this->snapshot($user);
+                $wasActive = (bool) $user->is_active;
 
-            if (array_key_exists('name', $validated)) {
-                $user->name = $validated['name'];
+                if (array_key_exists('name', $validated)) {
+                    $user->name = $validated['name'];
+                }
+                if (array_key_exists('username', $validated)) {
+                    $user->username = $validated['username'];
+                }
+
+                $deactivating = array_key_exists('is_active', $validated) && ! (bool) $validated['is_active'];
+                if (array_key_exists('is_active', $validated)) {
+                    $user->is_active = (bool) $validated['is_active'];
+                }
+                if ($deactivating) {
+                    $user->auth_version = ((int) $user->auth_version) + 1;
+                }
+
+                // Menyimpan role utama + stock_location_id + pivot.
+                // Perubahan akses/lokasi tidak mencabut sesi (lihat
+                // docblock kelas); hanya penonaktifan yang mencabut.
+                $user->syncAccesses($finalAccesses, $finalLocationId);
+
+                if ($deactivating) {
+                    $this->loginLock->revokeAllSessions($user);
+                }
+
+                AuditLog::query()->create([
+                    'actor_id' => $actor->id,
+                    'target_id' => $user->id,
+                    'action' => 'employee.updated',
+                    'changes' => [
+                        'before' => $before,
+                        'after' => $this->snapshot($user),
+                        'sessions_revoked' => $deactivating,
+                    ],
+                    'ip_address' => $request->ip(),
+                    'user_agent' => $request->userAgent(),
+                ]);
+
+                if ($wasActive && $deactivating) {
+                    $this->notifications->notifyAdmins(
+                        storeId: (int) $actor->store_id,
+                        exceptUserId: (int) $actor->id,
+                        type: 'employee_account.deactivated',
+                        title: 'Akun karyawan dinonaktifkan',
+                        body: "Akun karyawan {$user->name} ({$user->username}) dinonaktifkan oleh {$actor->name}.",
+                        targetType: 'user',
+                        targetId: (int) $user->id,
+                        dedupeKey: "employee_account:{$user->id}:deactivated:v{$user->auth_version}",
+                    );
+                }
+
+                return $user;
+            });
+        } catch (QueryException $e) {
+            if (! UsernameTaken::isDatabaseViolation($e)) {
+                throw $e;
             }
-            if (array_key_exists('username', $validated)) {
-                $user->username = $validated['username'];
-            }
 
-            $deactivating = array_key_exists('is_active', $validated) && ! (bool) $validated['is_active'];
-            if (array_key_exists('is_active', $validated)) {
-                $user->is_active = (bool) $validated['is_active'];
-            }
-            if ($deactivating) {
-                $user->auth_version = ((int) $user->auth_version) + 1;
-            }
-
-            // Menyimpan role utama + stock_location_id + pivot.
-            // Perubahan akses/lokasi tidak mencabut sesi (lihat
-            // docblock kelas); hanya penonaktifan yang mencabut.
-            $user->syncAccesses($finalAccesses, $finalLocationId);
-
-            if ($deactivating) {
-                $this->loginLock->revokeAllSessions($user);
-            }
-
-            AuditLog::query()->create([
-                'actor_id' => $actor->id,
-                'target_id' => $user->id,
-                'action' => 'employee.updated',
-                'changes' => [
-                    'before' => $before,
-                    'after' => $this->snapshot($user),
-                    'sessions_revoked' => $deactivating,
-                ],
-                'ip_address' => $request->ip(),
-                'user_agent' => $request->userAgent(),
-            ]);
-
-            if ($wasActive && $deactivating) {
-                $this->notifications->notifyAdmins(
-                    storeId: (int) $actor->store_id,
-                    exceptUserId: (int) $actor->id,
-                    type: 'employee_account.deactivated',
-                    title: 'Akun karyawan dinonaktifkan',
-                    body: "Akun karyawan {$user->name} ({$user->username}) dinonaktifkan oleh {$actor->name}.",
-                    targetType: 'user',
-                    targetId: (int) $user->id,
-                    dedupeKey: "employee_account:{$user->id}:deactivated:v{$user->auth_version}",
-                );
-            }
-
-            return $user;
-        });
+            return UsernameTaken::response();
+        }
 
         return ApiResponse::success([
             'user' => $employee->toApiArray(),

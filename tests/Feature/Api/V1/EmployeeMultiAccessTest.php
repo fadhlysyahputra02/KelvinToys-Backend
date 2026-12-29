@@ -416,9 +416,13 @@ class EmployeeMultiAccessTest extends TestCase
             ->assertJsonPath('data.user.stock_location_id', null);
 
         // Username unik; ganti username sendiri boleh.
+        $this->createEmployee('sales_pembanding', ['sales']);
         $this->as($this->adminToken)
-            ->patchJson("/api/v1/admin/employees/{$employee->id}", ['username' => $this->sales->username])
-            ->assertStatus(422);
+            ->patchJson("/api/v1/admin/employees/{$employee->id}", ['username' => 'sales_pembanding'])
+            ->assertStatus(422)
+            ->assertJsonPath('error.code', 'USERNAME_TAKEN')
+            ->assertJsonPath('error.message', 'Username sudah terpakai.')
+            ->assertJsonPath('error.details.username.0', 'Username sudah terpakai.');
         $this->as($this->adminToken)
             ->patchJson("/api/v1/admin/employees/{$employee->id}", [
                 'name' => 'Dodi Baru', 'username' => 'dodi_baru',
@@ -426,6 +430,88 @@ class EmployeeMultiAccessTest extends TestCase
             ->assertJsonPath('data.user.name', 'Dodi Baru')
             ->assertJsonPath('data.user.username', 'dodi_baru')
             ->assertJsonPath('data.user.accesses', ['sales']);
+    }
+
+    public function test_duplicate_username_on_create_and_update_returns_username_taken(): void
+    {
+        [$employee] = $this->createEmployee('karyawan_satu', ['sales']);
+
+        // Buat karyawan dengan username yang sama: kode spesifik,
+        // pesan jelas, tanpa error database mentah, akun tidak dobel.
+        $duplicate = $this->as($this->adminToken)->postJson('/api/v1/admin/employees', [
+            'name' => 'Karyawan Duplikat',
+            'username' => 'karyawan_satu',
+            'password' => 'InitialPass123!',
+            'accesses' => ['sales'],
+        ]);
+        $duplicate->assertStatus(422)
+            ->assertJsonPath('success', false)
+            ->assertJsonPath('error.code', 'USERNAME_TAKEN')
+            ->assertJsonPath('error.message', 'Username sudah terpakai.')
+            ->assertJsonPath('error.details.username.0', 'Username sudah terpakai.');
+        $this->assertStringNotContainsString('SQLSTATE', $duplicate->getContent());
+        $this->assertStringNotContainsString('UNIQUE constraint', $duplicate->getContent());
+        $this->assertStringNotContainsString('Duplicate entry', $duplicate->getContent());
+        $this->assertSame(1, User::query()->where('username', 'karyawan_satu')->count());
+
+        // Username unik global: milik administrator pun ditolak
+        // dengan respons yang sama.
+        User::factory()->administrator()->inStore($this->store)->create(['username' => 'admin_pemilik']);
+        $this->as($this->adminToken)->postJson('/api/v1/admin/employees', [
+            'name' => 'Peniru Admin',
+            'username' => 'admin_pemilik',
+            'password' => 'InitialPass123!',
+            'accesses' => ['sales'],
+        ])->assertStatus(422)
+            ->assertJsonPath('error.code', 'USERNAME_TAKEN')
+            ->assertJsonPath('error.message', 'Username sudah terpakai.');
+
+        // Username unik global lintas toko: milik karyawan toko
+        // lain juga ditolak, bukan hanya username di toko sendiri.
+        $storeB = Store::query()->create(['name' => 'Toko B Username', 'is_active' => true]);
+        User::factory()->sales()->inStore($storeB)->create(['username' => 'karyawan_toko_lain']);
+        $this->as($this->adminToken)->postJson('/api/v1/admin/employees', [
+            'name' => 'Peniru Toko Lain',
+            'username' => 'karyawan_toko_lain',
+            'password' => 'InitialPass123!',
+            'accesses' => ['sales'],
+        ])->assertStatus(422)
+            ->assertJsonPath('error.code', 'USERNAME_TAKEN')
+            ->assertJsonPath('error.message', 'Username sudah terpakai.');
+
+        // Edit tanpa ganti username (username sama persis) tetap lolos.
+        $this->as($this->adminToken)
+            ->patchJson("/api/v1/admin/employees/{$employee->id}", [
+                'name' => 'Karyawan Satu Baru',
+                'username' => 'karyawan_satu',
+            ])->assertOk()
+            ->assertJsonPath('data.user.name', 'Karyawan Satu Baru')
+            ->assertJsonPath('data.user.username', 'karyawan_satu');
+
+        // Edit ganti ke username milik user lain ditolak pesan sama
+        // dan username di database tidak berubah.
+        User::factory()->sales()->inStore($this->store)->create(['username' => 'sales_lain']);
+        $this->as($this->adminToken)
+            ->patchJson("/api/v1/admin/employees/{$employee->id}", ['username' => 'sales_lain'])
+            ->assertStatus(422)
+            ->assertJsonPath('error.code', 'USERNAME_TAKEN')
+            ->assertJsonPath('error.message', 'Username sudah terpakai.')
+            ->assertJsonPath('error.details.username.0', 'Username sudah terpakai.');
+        $this->as($this->adminToken)
+            ->patchJson("/api/v1/admin/employees/{$employee->id}", ['username' => 'karyawan_toko_lain'])
+            ->assertStatus(422)
+            ->assertJsonPath('error.code', 'USERNAME_TAKEN')
+            ->assertJsonPath('error.message', 'Username sudah terpakai.');
+        $this->assertSame('karyawan_satu', $employee->refresh()->username);
+
+        // Validasi lain yang bukan username duplikat tetap generik.
+        $this->as($this->adminToken)->postJson('/api/v1/admin/employees', [
+            'name' => 'Akses Salah',
+            'username' => 'akses_salah',
+            'password' => 'InitialPass123!',
+            'accesses' => ['warehouse'],
+        ])->assertStatus(422)
+            ->assertJsonPath('error.code', 'VALIDATION_ERROR');
     }
 
     public function test_employee_store_isolation_and_administrator_not_manageable(): void

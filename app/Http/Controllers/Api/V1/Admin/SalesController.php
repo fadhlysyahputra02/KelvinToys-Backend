@@ -9,10 +9,13 @@ use App\Services\AppNotificationService;
 use App\Services\SalesLoginLockService;
 use App\Support\ApiResponse;
 use App\Support\UserAccountHistory;
+use App\Support\UsernameTaken;
+use Illuminate\Database\QueryException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
+use Illuminate\Validation\ValidationException;
 
 /**
  * Pengelolaan akun sales oleh administrator toko yang sama (jalur
@@ -72,59 +75,75 @@ class SalesController extends Controller
 
     public function store(Request $request): JsonResponse
     {
-        $validated = $request->validate([
-            'name' => ['required', 'string', 'max:255'],
-            'username' => ['required', 'string', 'alpha_dash', 'min:3', 'max:64', Rule::unique('users', 'username')],
-            'password' => ['required', 'string', 'min:8', 'max:128'],
-            'is_active' => ['nullable', 'boolean'],
-        ]);
+        try {
+            $validated = $request->validate([
+                'name' => ['required', 'string', 'max:255'],
+                'username' => ['required', 'string', 'alpha_dash', 'min:3', 'max:64', Rule::unique('users', 'username')],
+                'password' => ['required', 'string', 'min:8', 'max:128'],
+                'is_active' => ['nullable', 'boolean'],
+            ]);
+        } catch (ValidationException $e) {
+            // Sama seperti endpoint karyawan: username duplikat
+            // (unik global) diberi kode spesifik USERNAME_TAKEN.
+            throw_if(($response = UsernameTaken::fromValidationException($e)) === null, $e);
+
+            return $response;
+        }
 
         /** @var User $actor */
         $actor = $request->user();
 
-        $sales = DB::transaction(function () use ($validated, $actor, $request): User {
-            $user = new User;
-            $user->store_id = $actor->store_id;
-            $user->name = $validated['name'];
-            $user->username = $validated['username'];
-            $user->password = $validated['password'];
-            $user->role = User::ROLE_SALES;
-            $user->is_active = array_key_exists('is_active', $validated) ? (bool) $validated['is_active'] : true;
-            $user->auth_version = 1;
-            $user->save();
-            $user->syncAccesses([User::ROLE_SALES]);
+        try {
+            $sales = DB::transaction(function () use ($validated, $actor, $request): User {
+                $user = new User;
+                $user->store_id = $actor->store_id;
+                $user->name = $validated['name'];
+                $user->username = $validated['username'];
+                $user->password = $validated['password'];
+                $user->role = User::ROLE_SALES;
+                $user->is_active = array_key_exists('is_active', $validated) ? (bool) $validated['is_active'] : true;
+                $user->auth_version = 1;
+                $user->save();
+                $user->syncAccesses([User::ROLE_SALES]);
 
-            AuditLog::query()->create([
-                'actor_id' => $actor->id,
-                'target_id' => $user->id,
-                'action' => 'sales.created',
-                'changes' => [
-                    'after' => [
-                        'name' => $user->name,
-                        'username' => $user->username,
-                        'role' => $user->role,
-                        'accesses' => $user->accessList(),
-                        'is_active' => $user->is_active,
+                AuditLog::query()->create([
+                    'actor_id' => $actor->id,
+                    'target_id' => $user->id,
+                    'action' => 'sales.created',
+                    'changes' => [
+                        'after' => [
+                            'name' => $user->name,
+                            'username' => $user->username,
+                            'role' => $user->role,
+                            'accesses' => $user->accessList(),
+                            'is_active' => $user->is_active,
+                        ],
                     ],
-                ],
-                'ip_address' => $request->ip(),
-                'user_agent' => $request->userAgent(),
-            ]);
+                    'ip_address' => $request->ip(),
+                    'user_agent' => $request->userAgent(),
+                ]);
 
-            $this->notifications->notifyAdmins(
-                storeId: (int) $actor->store_id,
-                exceptUserId: (int) $actor->id,
-                type: 'sales_account.created',
-                title: 'Akun sales baru dibuat',
-                body: "Akun sales {$user->name} ({$user->username}) dibuat oleh {$actor->name}.",
-                targetType: 'user',
-                targetId: (int) $user->id,
-                targetPath: '/admin/pengguna-sales',
-                dedupeKey: "sales_account:{$user->id}:created",
-            );
+                $this->notifications->notifyAdmins(
+                    storeId: (int) $actor->store_id,
+                    exceptUserId: (int) $actor->id,
+                    type: 'sales_account.created',
+                    title: 'Akun sales baru dibuat',
+                    body: "Akun sales {$user->name} ({$user->username}) dibuat oleh {$actor->name}.",
+                    targetType: 'user',
+                    targetId: (int) $user->id,
+                    targetPath: '/admin/pengguna-sales',
+                    dedupeKey: "sales_account:{$user->id}:created",
+                );
 
-            return $user;
-        });
+                return $user;
+            });
+        } catch (QueryException $e) {
+            if (! UsernameTaken::isDatabaseViolation($e)) {
+                throw $e;
+            }
+
+            return UsernameTaken::response();
+        }
 
         return ApiResponse::success([
             'user' => $sales->toApiArray(),
