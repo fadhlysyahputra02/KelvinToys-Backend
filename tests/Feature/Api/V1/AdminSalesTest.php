@@ -59,15 +59,23 @@ class AdminSalesTest extends TestCase
 
         $salesId = (int) $createResponse->json('data.user.id');
 
-        // Unique username validation
-        $this->withToken($adminToken)
+        // Unique username validation: kode spesifik yang sama
+        // seperti endpoint karyawan, bukan pesan generik.
+        $duplicate = $this->withToken($adminToken)
             ->postJson('/api/v1/admin/sales', [
                 'name' => 'Duplicate',
                 'username' => 'budi_sales',
                 'password' => 'InitialPass123!',
-            ])
-            ->assertStatus(422)
-            ->assertJsonPath('error.code', 'VALIDATION_ERROR');
+            ]);
+        $duplicate->assertStatus(422)
+            ->assertJsonPath('success', false)
+            ->assertJsonPath('error.code', 'USERNAME_TAKEN')
+            ->assertJsonPath('error.message', 'Username sudah terpakai.')
+            ->assertJsonPath('error.details.username.0', 'Username sudah terpakai.');
+        $this->assertStringNotContainsString('SQLSTATE', $duplicate->getContent());
+        $this->assertStringNotContainsString('UNIQUE constraint', $duplicate->getContent());
+        $this->assertStringNotContainsString('Duplicate entry', $duplicate->getContent());
+        $this->assertSame(1, User::query()->where('username', 'budi_sales')->count());
 
         // Paginated list
         $this->withToken($adminToken)

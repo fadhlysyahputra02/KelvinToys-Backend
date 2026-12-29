@@ -49,13 +49,14 @@
 }
 ```
 
-Untuk `VALIDATION_ERROR`, objek `error` juga menyertakan `details` berisi daftar error per field.
+Untuk `VALIDATION_ERROR` dan `USERNAME_TAKEN`, objek `error` juga menyertakan `details` berisi daftar error per field.
 
 ### Daftar Kode Error
 
 | HTTP Status | `error.code` | Kapan Terjadi |
 | --- | --- | --- |
-| `422` | `VALIDATION_ERROR` | Payload request tidak valid (mis. field wajib kosong, `username` sudah dipakai). |
+| `422` | `VALIDATION_ERROR` | Payload request tidak valid (mis. field wajib kosong). |
+| `422` | `USERNAME_TAKEN` | `username` sudah dipakai akun lain (unik global, lintas toko/role) saat membuat/mengedit akun karyawan (`POST/PATCH /api/v1/admin/employees`) atau membuat akun sales lama (`POST /api/v1/admin/sales`). `error.message` = `Username sudah terpakai.` dan `error.details.username[0]` sama. Edit karyawan tanpa ganti username tetap lolos. |
 | `401` | `INVALID_CREDENTIALS` | `username` tidak ditemukan, password salah, atau akun nonaktif saat login (sengaja disamakan agar tidak membocorkan status akun). |
 | `401` | `UNAUTHENTICATED` | Tidak ada sesi/token valid, atau token mobile sudah dicabut/kedaluwarsa. |
 | `401` | `SESSION_REPLACED` | Sesi Web atau token mobile dicabut (reset/ganti password atau penonaktifan akun; `auth_version` tidak lagi cocok). |
@@ -260,6 +261,7 @@ Membuat akun `sales` baru (`role` selalu ditetapkan `sales` oleh server).
   }
   ```
 - **Respons (`201 Created`):** `{ "success": true, "data": { "user": { ... } } }`
+- **Username duplikat:** ditolak `422 USERNAME_TAKEN` dengan pesan `Username sudah terpakai.` (username unik global).
 
 ### `PATCH /api/v1/admin/sales/{id}`
 Memperbarui nama tampilan akun `sales`.
@@ -663,6 +665,9 @@ akses karyawan hanya `sales` dan/atau `admin_gudang`.
   `STOCK_LOCATION_INVALID`); tanpa akses itu `stock_location_id`
   disimpan `null`. Payload user: `role`, `accesses`,
   `stock_location_id`, `stock_location`, `admin_gudang_unbound`.
+  Username unik global: buat/edit dengan username milik user lain
+  ditolak `422 USERNAME_TAKEN` (`Username sudah terpakai.`, detail di
+  `error.details.username`); edit tanpa ganti username tetap lolos.
 - **Checklist:** jalur kanonis `GET /api/v1/checklists`,
   `GET /api/v1/checklists/{orderId}`,
   `PATCH /api/v1/checklists/{orderId}/items/{itemId}` (`is_checked`),
