@@ -36,7 +36,9 @@ class CustomerController extends Controller
         $sortDir = $validated['sort_dir'] ?? 'asc';
         $search = Customer::normalizeDisplayName((string) ($validated['search'] ?? ''));
 
-        $query = Customer::query();
+        // withLastOrderAt: last_order_at/days_since_last_order ikut
+        // payload tiap item tanpa query tambahan per pelanggan.
+        $query = Customer::query()->withLastOrderAt();
 
         if ($user->isSales()) {
             $query->where('is_active', true);
@@ -69,7 +71,7 @@ class CustomerController extends Controller
         /** @var User $user */
         $user = $request->user();
 
-        $query = Customer::query();
+        $query = Customer::query()->withLastOrderAt();
         if ($user->isSales()) {
             $query->where('is_active', true);
         }
