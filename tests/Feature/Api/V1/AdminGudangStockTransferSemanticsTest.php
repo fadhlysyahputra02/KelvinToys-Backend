@@ -9,6 +9,7 @@ use App\Models\StockMovement;
 use App\Models\StockTransfer;
 use App\Models\Store;
 use App\Models\User;
+use App\Models\WarehouseTransferRequest;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Str;
 use Tests\TestCase;
@@ -16,9 +17,13 @@ use Tests\TestCase;
 /**
  * Semantik stok gudang luar admin_gudang = PINDAHAN dari store,
  * bukan stok baru: tambah/edit naik mengambil selisih dari stok
- * tersedia store, edit turun/hapus mengembalikan qty ke store,
- * total agregat selalu tetap, dan setiap pindahan tercatat sebagai
- * transfer (stock_transfers + pasangan stock_movements).
+ * tersedia store. Edit turun/hapus baris ber-qty TIDAK langsung
+ * mengembalikan qty ke store (ditolak 422
+ * WAREHOUSE_TRANSFER_APPROVAL_REQUIRED tanpa mutasi): pindah ke
+ * store hanya lewat pengajuan yang disetujui admin utama, hapus
+ * langsung hanya baris kosong. Total agregat selalu tetap, dan
+ * setiap pindahan tercatat sebagai transfer (stock_transfers +
+ * pasangan stock_movements).
  */
 class AdminGudangStockTransferSemanticsTest extends TestCase
 {
@@ -209,7 +214,7 @@ class AdminGudangStockTransferSemanticsTest extends TestCase
         $this->assertSame($transferId, (int) $history->json('data.items.0.reference_id'));
     }
 
-    public function test_edit_up_takes_difference_from_store_and_edit_down_returns_it(): void
+    public function test_edit_up_takes_difference_from_store_and_edit_down_requires_admin_approval(): void
     {
         $product = $this->makeProduct('SEM-EDIT', 300);
 
@@ -220,7 +225,7 @@ class AdminGudangStockTransferSemanticsTest extends TestCase
             ])
             ->assertCreated();
 
-        // Edit naik 5 -> 12: selisih 7 diambil dari store.
+        // Edit naik 5 -> 12: selisih 7 diambil dari store, langsung.
         $this->as($this->adminGudangToken)
             ->patchJson("/api/v1/admin-gudang/products/{$product->id}", ['quantity_pieces' => 12])
             ->assertOk()
@@ -230,28 +235,60 @@ class AdminGudangStockTransferSemanticsTest extends TestCase
         $this->assertSame(12, $this->locationQty($product, $this->external));
         $this->assertSame(300, (int) $product->fresh()->sellable_stock);
 
-        // Edit turun 12 -> 4: selisih 8 kembali ke store.
-        $down = $this->as($this->adminGudangToken)
+        // Edit turun langsung 12 -> 4 lewat endpoint lama DITOLAK:
+        // itu bypass persetujuan admin utama. Stok tidak bergerak,
+        // tidak ada transfer/pengajuan yang tercipta diam-diam.
+        $transfersBefore = StockTransfer::withoutGlobalScopes()
+            ->where('product_id', $product->id)->count();
+        $this->as($this->adminGudangToken)
             ->patchJson("/api/v1/admin-gudang/products/{$product->id}", ['quantity_pieces' => 4])
+            ->assertStatus(422)
+            ->assertJsonPath('error.code', 'WAREHOUSE_TRANSFER_APPROVAL_REQUIRED')
+            ->assertJsonPath('error.details.direction', 'warehouse_to_store')
+            ->assertJsonPath('error.details.from_stock_location_id', (int) $this->external->id)
+            ->assertJsonPath('error.details.to_stock_location_id', (int) $this->storeLocation->id)
+            ->assertJsonPath('error.details.quantity_before', 12)
+            ->assertJsonPath('error.details.quantity_after', 4)
+            ->assertJsonPath('error.details.requested_pieces', 8)
+            ->assertJsonPath('error.details.requires_admin_approval', true)
+            ->assertJsonPath('error.details.transfer_request_endpoint', '/api/v1/warehouse-transfer-requests');
+        $this->assertSame(288, $this->locationQty($product, $this->storeLocation));
+        $this->assertSame(12, $this->locationQty($product, $this->external));
+        $this->assertSame(300, (int) $product->fresh()->sellable_stock);
+        $this->assertSame($transfersBefore, StockTransfer::withoutGlobalScopes()
+            ->where('product_id', $product->id)->count());
+        $this->assertSame(0, WarehouseTransferRequest::withoutGlobalScopes()->count());
+
+        // Edit tetap (delta 0) tetap jalan tanpa transfer.
+        $this->as($this->adminGudangToken)
+            ->patchJson("/api/v1/admin-gudang/products/{$product->id}", ['quantity_pieces' => 12])
             ->assertOk()
             ->assertJsonPath('data.store_quantity_before', 288)
-            ->assertJsonPath('data.store_quantity_after', 296);
+            ->assertJsonPath('data.store_quantity_after', 288)
+            ->assertJsonPath('data.transfer_id', null);
+
+        // Jalur sahnya: ajukan selisih 8, stok belum bergerak
+        // selagi pending, baru berpindah setelah admin utama
+        // menyetujui (gudang 12 -> 4, store 288 -> 296).
+        $request = $this->as($this->adminGudangToken)
+            ->postJson('/api/v1/warehouse-transfer-requests', [
+                'product_id' => $product->id,
+                'quantity_pieces' => 8,
+                'reason' => 'Turunkan qty gudang menjadi 4',
+            ])
+            ->assertCreated();
+        $this->assertSame(288, $this->locationQty($product, $this->storeLocation));
+        $this->assertSame(12, $this->locationQty($product, $this->external));
+
+        $this->as($this->adminToken)
+            ->postJson('/api/v1/admin/warehouse-transfer-requests/'.$request->json('data.id').'/approve')
+            ->assertOk();
         $this->assertSame(296, $this->locationQty($product, $this->storeLocation));
         $this->assertSame(4, $this->locationQty($product, $this->external));
         $this->assertSame(300, (int) $product->fresh()->sellable_stock);
-
-        $transfer = StockTransfer::withoutGlobalScopes()
-            ->findOrFail((int) $down->json('data.transfer_id'));
-        $this->assertSame((int) $this->external->id, (int) $transfer->from_stock_location_id);
-        $this->assertSame((int) $this->storeLocation->id, (int) $transfer->to_stock_location_id);
-        $this->assertSame(8, (int) $transfer->quantity_pieces);
-        $this->assertSame(12, (int) $transfer->from_balance_before);
-        $this->assertSame(4, (int) $transfer->from_balance_after);
-        $this->assertSame(288, (int) $transfer->to_balance_before);
-        $this->assertSame(296, (int) $transfer->to_balance_after);
     }
 
-    public function test_delete_row_returns_all_quantity_to_store(): void
+    public function test_delete_row_with_quantity_requires_approval_and_empty_row_delete_still_works(): void
     {
         $product = $this->makeProduct('SEM-DEL', 300);
 
@@ -263,28 +300,57 @@ class AdminGudangStockTransferSemanticsTest extends TestCase
             ->assertCreated();
         $this->assertSame(295, $this->locationQty($product, $this->storeLocation));
 
+        // Hapus langsung baris ber-qty DITOLAK tanpa mutasi: qty
+        // penuhnya harus diajukan pindah ke store dan disetujui
+        // admin utama dulu, bukan kembali diam-diam lewat DELETE.
+        $this->as($this->adminGudangToken)
+            ->deleteJson("/api/v1/admin-gudang/products/{$product->id}")
+            ->assertStatus(422)
+            ->assertJsonPath('error.code', 'WAREHOUSE_TRANSFER_APPROVAL_REQUIRED')
+            ->assertJsonPath('error.details.direction', 'warehouse_to_store')
+            ->assertJsonPath('error.details.from_stock_location_id', (int) $this->external->id)
+            ->assertJsonPath('error.details.to_stock_location_id', (int) $this->storeLocation->id)
+            ->assertJsonPath('error.details.quantity_before', 5)
+            ->assertJsonPath('error.details.quantity_after', 0)
+            ->assertJsonPath('error.details.requested_pieces', 5)
+            ->assertJsonPath('error.details.requires_admin_approval', true);
+        $this->assertSame(295, $this->locationQty($product, $this->storeLocation));
+        $this->assertSame(5, $this->locationQty($product, $this->external));
+        $this->assertSame(300, (int) $product->fresh()->sellable_stock);
+        $this->assertSame(0, WarehouseTransferRequest::withoutGlobalScopes()->count());
+
+        // Ajukan qty penuh 5; selagi pending stok belum bergerak.
+        $request = $this->as($this->adminGudangToken)
+            ->postJson('/api/v1/warehouse-transfer-requests', [
+                'product_id' => $product->id,
+                'quantity_pieces' => 5,
+                'reason' => 'Hapus baris stok gudang: ajukan pindah semua qty ke Store',
+            ])
+            ->assertCreated();
+        $this->assertSame(295, $this->locationQty($product, $this->storeLocation));
+        $this->assertSame(5, $this->locationQty($product, $this->external));
+
+        // Disetujui admin utama: qty berpindah, baris menjadi kosong.
+        $this->as($this->adminToken)
+            ->postJson('/api/v1/admin/warehouse-transfer-requests/'.$request->json('data.id').'/approve')
+            ->assertOk();
+        $this->assertSame(300, $this->locationQty($product, $this->storeLocation));
+        $this->assertSame(0, $this->locationQty($product, $this->external));
+        $this->assertSame(300, (int) $product->fresh()->sellable_stock);
+
+        // Baris kosong kini bisa dihapus langsung, tanpa pindahan.
         $this->as($this->adminGudangToken)
             ->deleteJson("/api/v1/admin-gudang/products/{$product->id}")
             ->assertOk()
-            ->assertJsonPath('data.removed_quantity_pieces', 5)
-            ->assertJsonPath('data.returned_to_store_quantity_pieces', 5)
-            ->assertJsonPath('data.store_quantity_before', 295)
-            ->assertJsonPath('data.store_quantity_after', 300);
-
+            ->assertJsonPath('data.deleted', true)
+            ->assertJsonPath('data.removed_quantity_pieces', 0)
+            ->assertJsonPath('data.returned_to_store_quantity_pieces', 0)
+            ->assertJsonPath('data.store_quantity_before', 300)
+            ->assertJsonPath('data.store_quantity_after', 300)
+            ->assertJsonPath('data.transfer_id', null);
         $this->assertSame(300, $this->locationQty($product, $this->storeLocation));
         $this->assertNull($this->locationQty($product, $this->external));
         $this->assertSame(300, (int) $product->fresh()->sellable_stock);
-
-        $transfer = StockTransfer::withoutGlobalScopes()
-            ->where('product_id', $product->id)
-            ->orderByDesc('id')
-            ->firstOrFail();
-        $this->assertSame((int) $this->external->id, (int) $transfer->from_stock_location_id);
-        $this->assertSame((int) $this->storeLocation->id, (int) $transfer->to_stock_location_id);
-        $this->assertSame(5, (int) $transfer->from_balance_before);
-        $this->assertSame(0, (int) $transfer->from_balance_after);
-        $this->assertSame(295, (int) $transfer->to_balance_before);
-        $this->assertSame(300, (int) $transfer->to_balance_after);
     }
 
     public function test_add_and_edit_up_rejected_beyond_store_available_including_reservation(): void

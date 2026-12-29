@@ -19,7 +19,8 @@ use Tests\TestCase;
  * (store_to_warehouse default perilaku lama / warehouse_to_store).
  * Atomik, tidak melebihi stok tersedia lokasi asal (fisik -
  * reservasi - hold), total agregat tetap, log riwayat narasi
- * manusia, isolasi store, dan aturan admin_gudang tidak berubah.
+ * manusia, isolasi store, dan admin_gudang tidak bisa bypass
+ * persetujuan admin utama lewat endpoint qty lamanya.
  */
 class AdminStockTransferTwoWayTest extends TestCase
 {
@@ -433,7 +434,7 @@ class AdminStockTransferTwoWayTest extends TestCase
         $this->assertSame(0, (int) $movements->sum('quantity_delta'));
     }
 
-    public function test_admin_gudang_rules_unchanged_and_cannot_use_admin_transfer(): void
+    public function test_admin_gudang_cannot_bypass_approval_and_cannot_use_admin_transfer(): void
     {
         $product = $this->makeProduct('TWA-006', storeQty: 10, externalQty: 10);
         $adminGudang = User::factory()->adminGudang($this->external->id)->inStore($this->store)
@@ -453,18 +454,47 @@ class AdminStockTransferTwoWayTest extends TestCase
             )->assertForbidden();
         }
 
-        // Aturan lama admin_gudang utuh: edit qty gudangnya turun
-        // 10 -> 7 mengembalikan 3 ke store, total tetap.
+        // Bypass lewat endpoint lama ditutup: edit qty turun
+        // 10 -> 7 dan hapus baris ber-qty ditolak 422 tanpa
+        // menggerakkan stok gudang luar maupun store.
         $this->as($agToken)->patchJson("/api/v1/admin-gudang/products/{$product->id}", [
             'quantity_pieces' => 7,
-        ])->assertOk()
-            ->assertJsonPath('data.store_quantity_before', 10)
-            ->assertJsonPath('data.store_quantity_after', 13);
-        $this->assertSame(13, $this->locationQty($product, $this->storeLocation));
-        $this->assertSame(7, $this->locationQty($product, $this->external));
+        ])->assertStatus(422)
+            ->assertJsonPath('error.code', 'WAREHOUSE_TRANSFER_APPROVAL_REQUIRED')
+            ->assertJsonPath('error.details.requested_pieces', 3);
+        $this->as($agToken)->deleteJson("/api/v1/admin-gudang/products/{$product->id}")
+            ->assertStatus(422)
+            ->assertJsonPath('error.code', 'WAREHOUSE_TRANSFER_APPROVAL_REQUIRED')
+            ->assertJsonPath('error.details.requested_pieces', 10);
+        $this->assertSame(10, $this->locationQty($product, $this->storeLocation));
+        $this->assertSame(10, $this->locationQty($product, $this->external));
         $this->assertSame(20, (int) $product->fresh()->sellable_stock);
 
-        // Riwayat admin_gudang memuat event tarik/edit itu sebagai
+        // Edit naik tetap langsung mengambil selisih dari store.
+        $this->as($agToken)->patchJson("/api/v1/admin-gudang/products/{$product->id}", [
+            'quantity_pieces' => 12,
+        ])->assertOk()
+            ->assertJsonPath('data.store_quantity_before', 10)
+            ->assertJsonPath('data.store_quantity_after', 8);
+        $this->assertSame(8, $this->locationQty($product, $this->storeLocation));
+        $this->assertSame(12, $this->locationQty($product, $this->external));
+
+        // Jalur sahnya pengajuan selisih 3 + persetujuan admin
+        // utama: gudang 12 -> 9, store 8 -> 11, total tetap.
+        $request = $this->as($agToken)->postJson('/api/v1/warehouse-transfer-requests', [
+            'product_id' => $product->id,
+            'quantity_pieces' => 3,
+        ])->assertCreated();
+        $this->assertSame(8, $this->locationQty($product, $this->storeLocation));
+        $this->assertSame(12, $this->locationQty($product, $this->external));
+        $this->as($this->adminToken)
+            ->postJson('/api/v1/admin/warehouse-transfer-requests/'.$request->json('data.id').'/approve')
+            ->assertOk();
+        $this->assertSame(11, $this->locationQty($product, $this->storeLocation));
+        $this->assertSame(9, $this->locationQty($product, $this->external));
+        $this->assertSame(20, (int) $product->fresh()->sellable_stock);
+
+        // Riwayat admin_gudang memuat event persetujuan itu sebagai
         // narasi warehouse_to_store dari gudangnya sendiri.
         $own = $this->as($agToken)->getJson(
             '/api/v1/admin-gudang/stock-movements?movement_type=transfer&product_id='.$product->id
@@ -472,8 +502,9 @@ class AdminStockTransferTwoWayTest extends TestCase
         $event = collect($own->json('data.items'))->firstWhere('transfer_direction', 'warehouse_to_store');
         $this->assertNotNull($event);
         $this->assertStringContainsString(
-            'Admin Gudang Belakang memindahkan 3 pcs Barang TWA-006 (TWA-006) '
-            .'dari Stock Gudang Luar Gudang Belakang ke Stock Gudang Store.',
+            'Admin Gudang Belakang mengajukan pindah 3 pcs Barang TWA-006 (TWA-006) '
+            .'dari Stock Gudang Luar Gudang Belakang ke Stock Gudang Store; '
+            .'Admin Utama menyetujui dan memindahkannya.',
             (string) $event['narrative'],
         );
         $this->assertStringContainsString('WIB.', (string) $event['narrative']);

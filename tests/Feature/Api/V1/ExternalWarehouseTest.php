@@ -29,7 +29,6 @@ class ExternalWarehouseTest extends TestCase
 
     private User $sales;
 
-
     private string $adminToken;
 
     private string $salesToken;
@@ -622,8 +621,9 @@ class ExternalWarehouseTest extends TestCase
             ->deleteJson("/api/v1/admin-gudang/products/{$product->id}")
             ->assertStatus(422);
 
-        // Batalkan pesanan, lalu hapus dari gudang: seluruh qty
-        // kembali ke store, total agregat tetap.
+        // Batalkan pesanan. Hapus langsung baris ber-qty tetap
+        // ditolak: qty-nya tidak boleh kembali ke store tanpa
+        // persetujuan admin utama, stok tidak bergerak.
         $this->as($this->adminToken)
             ->postJson("/api/v1/admin/orders/{$orderId}/cancel", [
                 'idempotency_key' => $this->key('cancel-ag'),
@@ -633,11 +633,32 @@ class ExternalWarehouseTest extends TestCase
             ->assertOk();
         $this->as($token)
             ->deleteJson("/api/v1/admin-gudang/products/{$product->id}")
-            ->assertOk()
-            ->assertJsonPath('data.removed_quantity_pieces', 9)
-            ->assertJsonPath('data.returned_to_store_quantity_pieces', 9);
+            ->assertStatus(422)
+            ->assertJsonPath('error.code', 'WAREHOUSE_TRANSFER_APPROVAL_REQUIRED')
+            ->assertJsonPath('error.details.requested_pieces', 9);
+        $this->assertSame(12, (int) $product->fresh()->sellable_stock);
+        $this->assertSame(3, (int) $this->locationRow($product, $storeLocation)->quantity_pieces);
+        $this->assertSame(9, (int) $this->locationRow($product, $external)->quantity_pieces);
+
+        // Ajukan qty penuh dan disetujui admin utama: qty berpindah
+        // ke store, baris kosongnya lalu bisa dihapus langsung.
+        $request = $this->as($token)
+            ->postJson('/api/v1/warehouse-transfer-requests', [
+                'product_id' => $product->id,
+                'quantity_pieces' => 9,
+            ])
+            ->assertCreated();
+        $this->as($this->adminToken)
+            ->postJson('/api/v1/admin/warehouse-transfer-requests/'.$request->json('data.id').'/approve')
+            ->assertOk();
         $this->assertSame(12, (int) $product->fresh()->sellable_stock);
         $this->assertSame(12, (int) $this->locationRow($product, $storeLocation)->quantity_pieces);
+        $this->assertSame(0, (int) $this->locationRow($product, $external)->quantity_pieces);
+        $this->as($token)
+            ->deleteJson("/api/v1/admin-gudang/products/{$product->id}")
+            ->assertOk()
+            ->assertJsonPath('data.removed_quantity_pieces', 0)
+            ->assertJsonPath('data.returned_to_store_quantity_pieces', 0);
         $this->assertNull($this->locationRow($product, $external));
 
         // Admin gudang gudang lain tidak melihat checklist gudang ini.

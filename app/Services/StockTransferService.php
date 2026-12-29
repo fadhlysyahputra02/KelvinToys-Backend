@@ -23,10 +23,12 @@ use Illuminate\Support\Str;
  *   (transfer() + direction store_to_warehouse (default perilaku
  *   lama) / warehouse_to_store, idempoten bila idempotency_key
  *   dikirim);
- * - admin_gudang: tambah/edit qty gudang luarnya mengambil selisih
- *   dari store, edit turun/hapus baris mengembalikan selisih/seluruh
- *   qty ke store (AdminGudangProductController, memakai
- *   recordTransfer() yang sama agar tidak dobel hitung).
+ * - admin_gudang: tambah/edit naik qty gudang luarnya mengambil
+ *   selisih dari store (AdminGudangProductController); edit
+ *   turun/hapus baris ber-qty ditolak di sana dan hanya berpindah
+ *   ke store lewat pengajuan yang disetujui admin utama
+ *   (WarehouseTransferRequestService). Keduanya memakai
+ *   recordTransfer() yang sama agar tidak dobel hitung.
  *
  * Atomik dalam satu transaksi: qty fisik asal berkurang dan tujuan
  * bertambah sebesar qty yang sama; total agregat produk tidak
@@ -256,9 +258,10 @@ class StockTransferService
      * product sudah dikunci (lockForUpdate) dan ketersediaan asal
      * (fisik - reservasi - hold) sudah divalidasi pemanggil;
      * $quantityPieces harus > 0. Dipakai transfer admin utama
-     * (store <-> gudang luar, dua arah) dan tambah/edit/hapus qty admin_gudang
-     * (store <-> gudang luarnya) agar kedua jalur konsisten dan
-     * tidak dobel hitung.
+     * (store <-> gudang luar, dua arah), tambah/edit naik qty
+     * admin_gudang (store -> gudang luarnya), dan persetujuan
+     * pengajuan admin_gudang (gudang luar -> store) agar semua
+     * jalur konsisten dan tidak dobel hitung.
      */
     public function recordTransfer(
         Product $product,

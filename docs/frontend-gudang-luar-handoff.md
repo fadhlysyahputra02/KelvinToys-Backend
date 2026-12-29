@@ -146,8 +146,8 @@ DELETE /admin-gudang/products/{productId}
   gudang luar sendiri).
 - POST menambahkan barang katalog yang belum ada di gudang itu
   (422 `PRODUCT_ALREADY_IN_STOCK_LOCATION` bila sudah ada; pakai
-  PATCH). PATCH mengeset qty absolut. DELETE membuang baris stok
-  lokasi itu.
+  PATCH). PATCH mengeset qty absolut naik/tetap. DELETE membuang
+  baris stok kosong lokasi itu.
 - **Semantiknya pindahan dari store, bukan stok baru:** POST qty N
   dan PATCH naik mengambil selisih dari stok tersedia store (fisik
   − reservasi − hold; store 300 + tambah 5 → store 295, gudang luar
@@ -155,12 +155,22 @@ DELETE /admin-gudang/products/{productId}
   422 `INSUFFICIENT_AVAILABLE_STOCK` (detail
   `available_pieces`/`requested_pieces`/dll.) — tampilkan pesan
   bahwa stok store tidak cukup, jangan tawarkan tambah stok baru.
-  PATCH turun mengembalikan selisih ke store; DELETE mengembalikan
-  seluruh qty ke store. Response POST/PATCH menyertakan
-  `quantity_before/after`, `store_quantity_before/after`,
-  `transfer_id`; DELETE menyertakan
-  `returned_to_store_quantity_pieces` + `store_quantity_before/after`
-  + `transfer_id`. Riwayatnya muncul sebagai **satu event**
+  PATCH turun dan DELETE baris ber-qty **ditolak 422
+  `WAREHOUSE_TRANSFER_APPROVAL_REQUIRED`** (detail
+  `requested_pieces` = selisih/qty penuh, `quantity_before/after`,
+  `transfer_request_endpoint`) tanpa menggerakkan stok: keduanya
+  harus menjadi pengajuan pindah ke store yang disetujui admin
+  utama (frontend mengarahkan edit turun sebesar selisih dan
+  hapus baris sebesar qty penuh ke pengajuan itu, bukan memanggil
+  endpoint ini; bila tetap terpanggil/menabrak perubahan qty di
+  server, tampilkan pesan penolakannya apa adanya). DELETE
+  langsung hanya baris kosong qty 0. Response POST/PATCH
+  menyertakan `quantity_before/after`,
+  `store_quantity_before/after`, `transfer_id`; DELETE baris
+  kosong menyertakan `removed_quantity_pieces: 0`,
+  `returned_to_store_quantity_pieces: 0` +
+  `store_quantity_before/after` (sama) + `transfer_id: null`.
+  Riwayatnya muncul sebagai **satu event**
   `type: transfer` berlabel `Transfer stok` (pasangan ledger
   `transfer_out`/`transfer_in` digabung; lihat kontrak event
   riwayat di `docs/api-contract.md`).

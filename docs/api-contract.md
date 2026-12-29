@@ -726,9 +726,17 @@ akses karyawan hanya `sales` dan/atau `admin_gudang`.
   luar +5, total agregat tetap 300). Selisih melebihi tersedia
   ditolak `422 INSUFFICIENT_AVAILABLE_STOCK` dengan detail
   `physical_pieces`/`reserved_pieces`/`held_pieces`/
-  `available_pieces`/`requested_pieces`. Edit qty turun
-  mengembalikan selisih ke store; `DELETE` baris stok gudang luar
-  mengembalikan seluruh qty ke store. Semua atomik dan tercatat
+  `available_pieces`/`requested_pieces`. Edit qty turun dan
+  `DELETE` baris stok gudang luar yang masih ber-qty **ditolak
+  `422 WAREHOUSE_TRANSFER_APPROVAL_REQUIRED`** (details
+  `direction: warehouse_to_store`, `from/to_stock_location_id`,
+  `quantity_before/after`, `requested_pieces` = selisih edit turun
+  / qty penuh hapus baris, `requires_admin_approval: true`,
+  `transfer_request_endpoint`) **tanpa menggerakkan stok**:
+  pindah gudang luar -> store oleh admin_gudang hanya lewat
+  pengajuan persetujuan admin utama di bawah, endpoint lama ini
+  bukan jalan pintasnya. `DELETE` langsung hanya baris kosong
+  qty 0. Semua pindahan yang terjadi atomik dan tercatat
   sebagai transfer (`stock_transfers` + pasangan movement
   `transfer_out`/`transfer_in` ber-referensi `stock_transfer`);
   response menyertakan `quantity_before/after` (gudang luar),
@@ -775,8 +783,10 @@ akses karyawan hanya `sales` dan/atau `admin_gudang`.
   `from/to_balance_before/after`. Admin gudang gudang luar yang
   terlibat menerima notifikasi dua arah
   (`stock_transfer.received` / `stock_transfer.pulled_back`).
-  Aturan admin_gudang tidak berubah: endpoint ini tetap khusus
-  administrator, admin_gudang tetap add/edit/hapus qty gudangnya.
+  Endpoint ini tetap khusus administrator (admin_gudang/sales
+  `403` dua arah); admin_gudang hanya tambah/edit naik qty
+  gudangnya langsung, sedangkan turun/hapus ber-qty lewat
+  pengajuan persetujuan di bawah.
 - **Permintaan pindah stok gudang luar -> store (admin_gudang,
   disetujui admin utama):** `POST /api/v1/warehouse-transfer-requests`
   (akses admin_gudang saja) dengan `product_id`, `quantity_pieces`

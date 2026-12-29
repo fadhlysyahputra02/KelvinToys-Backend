@@ -8,9 +8,11 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
 /**
  * Transfer stok antar lokasi di dalam satu store: transfer admin
- * utama dua arah (store <-> gudang luar) dan tambah/edit/hapus qty
- * admin_gudang (store <-> gudang luarnya; stok gudang luar adalah
- * pindahan dari store, bukan stok baru). Atomik: qty fisik asal berkurang dan
+ * utama dua arah (store <-> gudang luar), tambah/edit naik qty
+ * admin_gudang (store -> gudang luarnya), dan pengajuan admin_gudang
+ * yang disetujui admin utama (gudang luar -> store); stok gudang
+ * luar adalah pindahan dari store, bukan stok baru. Atomik: qty
+ * fisik asal berkurang dan
  * tujuan bertambah dalam transaksi yang sama, tidak melebihi stok
  * tersedia asal (fisik - reservasi - hold). Dua baris stock_movements
  * (transfer_out/transfer_in) mereferensikan transfer ini.
