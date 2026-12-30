@@ -121,15 +121,13 @@ class StockMovementHistoryTest extends TestCase
     /** Pindahkan 9 pcs DUMMY-005 Store -> Gudang Luar 1 oleh gudang1. */
     private function moveDummy005(): Product
     {
-        $product = $this->makeProduct('DUMMY-005', 69);
-
-        $this->as($this->adminGudangToken)
-            ->postJson('/api/v1/admin-gudang/products', [
-                'product_id' => $product->id,
-                'quantity_pieces' => 9,
-            ])
-            ->assertCreated();
-
+        $product = $this->makeProduct('DUMMY-005', 60);
+        ProductStockLocation::withoutGlobalScopes()->create(['store_id'=>$this->store->id,'product_id'=>$product->id,'stock_location_id'=>$this->external->id,'quantity_pieces'=>9,'reserved_pieces'=>0,'transfer_reserved_pieces'=>0]);
+        $product->sellable_stock = 69; $product->save();
+        $order = $this->as($this->adminToken)->postJson('/api/v1/stock-transfer-orders/mutations', ['warehouse_stock_location_id'=>$this->external->id,'items'=>[['product_id'=>$product->id,'quantity_pieces'=>9]]])->assertCreated();
+        $itemId = $order->json('data.items.0.id');
+        $this->as($this->adminGudangToken)->postJson('/api/v1/stock-transfer-orders/'.$order->json('data.id').'/handover', ['items'=>[['item_id'=>$itemId,'quantity_pieces'=>9]]])->assertOk();
+        $this->as($this->adminToken)->postJson('/api/v1/stock-transfer-orders/'.$order->json('data.id').'/receive', ['items'=>[['item_id'=>$itemId,'quantity_pieces'=>9]]])->assertOk();
         return $product;
     }
 
@@ -158,17 +156,17 @@ class StockMovementHistoryTest extends TestCase
         $this->assertNull($event['quantity_delta_for_location']);
 
         $this->assertSame(
-            ['id' => (int) $this->storeLocation->id, 'type' => 'store', 'name' => 'Store', 'label' => 'Stock Gudang Store'],
+            ['id' => (int) $this->external->id, 'type' => 'external', 'name' => 'Gudang Luar 1', 'label' => 'Stock Gudang Luar Gudang Luar 1'],
             $event['from_location'],
         );
         $this->assertSame(
-            ['id' => (int) $this->external->id, 'type' => 'external', 'name' => 'Gudang Luar 1', 'label' => 'Stock Gudang Luar Gudang Luar 1'],
+            ['id' => (int) $this->storeLocation->id, 'type' => 'store', 'name' => 'Store', 'label' => 'Stock Gudang Store'],
             $event['to_location'],
         );
-        $this->assertSame(69, $event['from_balance_before']);
-        $this->assertSame(60, $event['from_balance_after']);
-        $this->assertSame(0, $event['to_balance_before']);
-        $this->assertSame(9, $event['to_balance_after']);
+        $this->assertSame(9, $event['from_balance_before']);
+        $this->assertSame(0, $event['from_balance_after']);
+        $this->assertSame(60, $event['to_balance_before']);
+        $this->assertSame(69, $event['to_balance_after']);
         $this->assertSame(69, $event['total_before']);
         $this->assertSame(69, $event['total_after']);
         $this->assertSame(69, $event['balance_before']);
@@ -179,9 +177,7 @@ class StockMovementHistoryTest extends TestCase
         $this->assertSame('DUMMY-005', $event['item_code_snapshot']);
         $this->assertSame('Barang DUMMY-005', $event['product_name_snapshot']);
 
-        $this->assertSame((int) $this->adminGudang->id, $event['actor']['id']);
-        $this->assertSame('Gudang Satu', $event['actor']['name']);
-        $this->assertSame('gudang1', $event['actor']['username']);
+        $this->assertSame((int) $this->admin->id, $event['actor']['id']);
 
         $this->assertNotNull($event['occurred_at']);
         $this->assertSame($event['occurred_at'], $event['created_at']);
@@ -192,9 +188,9 @@ class StockMovementHistoryTest extends TestCase
 
         $this->assertGreaterThan(0, $event['transfer_id']);
         $this->assertSame('transfer:'.$event['transfer_id'], $event['event_id']);
-        $this->assertSame('stock_transfer', $event['reference_type']);
+        $this->assertSame('stock_transfer_order', $event['reference_type']);
         $this->assertSame($event['transfer_id'], $event['reference_id']);
-        $this->assertSame('stock_transfer', $event['reference']['type']);
+        $this->assertSame('stock_transfer_order', $event['reference']['type']);
         $this->assertSame($event['transfer_id'], $event['reference']['id']);
         $this->assertSame('Transfer stok #'.$event['transfer_id'], $event['reference']['label']);
     }
@@ -203,42 +199,42 @@ class StockMovementHistoryTest extends TestCase
     {
         $product = $this->moveDummy005();
 
-        $fromStore = $this->as($this->adminToken)
+        $toStore = $this->as($this->adminToken)
             ->getJson('/api/v1/admin/inventory/movements?product_id='.$product->id
                 .'&stock_location_id='.$this->storeLocation->id)
             ->assertOk()
             ->assertJsonPath('data.pagination.total', 1)
             ->json('data.items.0');
-        $this->assertSame('transfer', $fromStore['type']);
-        $this->assertSame('out', $fromStore['direction']);
-        $this->assertSame(9, $fromStore['quantity']);
-        $this->assertSame(-9, $fromStore['quantity_delta']);
-        $this->assertSame(-9, $fromStore['quantity_delta_for_location']);
-        $this->assertSame((int) $this->storeLocation->id, $fromStore['stock_location_id']);
-        $this->assertSame(69, $fromStore['location_balance_before']);
-        $this->assertSame(60, $fromStore['location_balance_after']);
-        $this->assertSame('Gudang Luar 1', $fromStore['to_location']['name']);
+        $this->assertSame('transfer', $toStore['type']);
+        $this->assertSame('in', $toStore['direction']);
+        $this->assertSame(9, $toStore['quantity']);
+        $this->assertSame(9, $toStore['quantity_delta']);
+        $this->assertSame(9, $toStore['quantity_delta_for_location']);
+        $this->assertSame((int) $this->storeLocation->id, $toStore['stock_location_id']);
+        $this->assertSame(60, $toStore['location_balance_before']);
+        $this->assertSame(69, $toStore['location_balance_after']);
+        $this->assertSame('Gudang Luar 1', $toStore['from_location']['name']);
 
-        $toExternal = $this->as($this->adminToken)
+        $fromExternal = $this->as($this->adminToken)
             ->getJson('/api/v1/admin/inventory/movements?product_id='.$product->id
                 .'&stock_location_id='.$this->external->id)
             ->assertOk()
             ->assertJsonPath('data.pagination.total', 1)
             ->json('data.items.0');
         // Event yang sama persis, dibaca dari sisi gudang luar.
-        $this->assertSame($fromStore['event_id'], $toExternal['event_id']);
-        $this->assertSame($fromStore['transfer_id'], $toExternal['transfer_id']);
-        $this->assertSame('in', $toExternal['direction']);
-        $this->assertSame(9, $toExternal['quantity_delta']);
-        $this->assertSame(9, $toExternal['quantity_delta_for_location']);
-        $this->assertSame((int) $this->external->id, $toExternal['stock_location_id']);
-        $this->assertSame(0, $toExternal['location_balance_before']);
-        $this->assertSame(9, $toExternal['location_balance_after']);
-        $this->assertSame('Store', $toExternal['from_location']['name']);
-        $this->assertSame(69, $toExternal['from_balance_before']);
-        $this->assertSame(60, $toExternal['from_balance_after']);
-        $this->assertSame(69, $toExternal['total_before']);
-        $this->assertSame(69, $toExternal['total_after']);
+        $this->assertSame($toStore['event_id'], $fromExternal['event_id']);
+        $this->assertSame($toStore['transfer_id'], $fromExternal['transfer_id']);
+        $this->assertSame('out', $fromExternal['direction']);
+        $this->assertSame(-9, $fromExternal['quantity_delta']);
+        $this->assertSame(-9, $fromExternal['quantity_delta_for_location']);
+        $this->assertSame((int) $this->external->id, $fromExternal['stock_location_id']);
+        $this->assertSame(9, $fromExternal['location_balance_before']);
+        $this->assertSame(0, $fromExternal['location_balance_after']);
+        $this->assertSame('Store', $fromExternal['to_location']['name']);
+        $this->assertSame(9, $fromExternal['from_balance_before']);
+        $this->assertSame(0, $fromExternal['from_balance_after']);
+        $this->assertSame(69, $fromExternal['total_before']);
+        $this->assertSame(69, $fromExternal['total_after']);
 
         // Filter tipe lama/baru ketiganya memilih event gabungan satu kali.
         foreach (['transfer', 'transfer_out', 'transfer_in'] as $type) {
@@ -257,11 +253,11 @@ class StockMovementHistoryTest extends TestCase
             ->assertOk()
             ->assertJsonPath('data.pagination.total', 1)
             ->json('data.items.0');
-        $this->assertSame($fromStore['event_id'], $own['event_id']);
-        $this->assertSame('in', $own['direction']);
-        $this->assertSame('gudang1', $own['actor']['username']);
-        $this->assertSame('Store', $own['from_location']['name']);
-        $this->assertSame('Gudang Luar 1', $own['to_location']['name']);
+        $this->assertSame($toStore['event_id'], $own['event_id']);
+        $this->assertSame('out', $own['direction']);
+        $this->assertSame($this->admin->username, $own['actor']['username']);
+        $this->assertSame('Gudang Luar 1', $own['from_location']['name']);
+        $this->assertSame('Store', $own['to_location']['name']);
     }
 
     public function test_all_movement_types_have_indonesian_labels_actor_time_and_reference(): void

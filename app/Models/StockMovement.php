@@ -87,6 +87,8 @@ class StockMovement extends Model
         'return_inspection_unsellable' => 'Retur tidak layak jual',
         'external_warehouse_adjustment' => 'Penyesuaian stok gudang luar',
         'external_warehouse_stock_removed' => 'Barang dihapus dari gudang luar',
+        'external_warehouse_correction' => 'Koreksi stok gudang luar',
+        'supplier_warehouse_receipt' => 'Penerimaan supplier gudang luar',
         self::TYPE_WAREHOUSE_TRANSFER_REJECTED => 'Permintaan transfer ditolak',
         'mark_unsellable' => 'Ditandai tidak layak jual',
         'receive_unsellable' => 'Penerimaan stok tidak layak jual',
@@ -442,7 +444,7 @@ class StockMovement extends Model
 
         return [
             'id' => (int) ($out ?? $this)->id,
-            'event_id' => $isTransfer && $referenceType === 'stock_transfer' && $referenceId
+            'event_id' => $isTransfer && in_array($referenceType, ['stock_transfer', 'stock_transfer_order'], true) && $referenceId
                 ? 'transfer:'.$referenceId
                 : 'movement:'.(int) ($out ?? $this)->id,
             'movement_ids' => array_values(array_filter([
@@ -499,7 +501,7 @@ class StockMovement extends Model
             'reference' => $reference,
             'reference_type' => $referenceType,
             'reference_id' => (int) $this->reference_id,
-            'transfer_id' => $referenceType === 'stock_transfer' ? $referenceId : null,
+            'transfer_id' => in_array($referenceType, ['stock_transfer', 'stock_transfer_order'], true) ? $referenceId : null,
             'warehouse_transfer_request_id' => $transferRequest !== null
                 ? (int) $transferRequest['id']
                 : ($referenceType === 'warehouse_transfer_request' ? $referenceId : null),
@@ -624,6 +626,7 @@ class StockMovement extends Model
     {
         return match ($referenceType) {
             'stock_transfer' => 'Transfer stok',
+            'stock_transfer_order' => 'Transfer stok',
             'order' => 'Pesanan',
             'warehouse_checklist' => 'Checklist pesanan',
             'sales_return' => 'Retur penjualan',
