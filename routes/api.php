@@ -257,6 +257,7 @@ Route::prefix('v1')->group(function (): void {
             Route::post('/', [EmployeeController::class, 'store']);
             Route::patch('/{id}', [EmployeeController::class, 'update'])->whereNumber('id');
             Route::post('/{id}/reset-password', [EmployeeController::class, 'resetPassword'])->whereNumber('id');
+            Route::post('/{id}/reset-session', [EmployeeController::class, 'resetSession'])->whereNumber('id');
             Route::delete('/{id}', [EmployeeController::class, 'destroy'])->whereNumber('id');
         });
 

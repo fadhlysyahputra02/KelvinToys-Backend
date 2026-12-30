@@ -16,6 +16,7 @@ use Illuminate\Database\QueryException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
 
@@ -45,6 +46,12 @@ use Illuminate\Validation\ValidationException;
  *   (pola akun sales lama). Hapus akun berriwayat hanya
  *   menonaktifkan agar histori tetap utuh; tanpa riwayat dihapus
  *   permanen.
+ * - Reset sesi (reset-session) hanya mencabut sesi login karyawan
+ *   (token Sanctum + sesi web) tanpa mengubah data akun/password,
+ *   agar karyawan bisa login lagi dengan password yang sama, mis.
+ *   saat perangkat lama hilang atau kunci satu perangkat nyangkut.
+ *   Admin utama tidak bisa mereset sesinya sendiri lewat endpoint
+ *   ini (422).
  *
  * Endpoint akun sales lama (admin/sales) tetap jalan untuk akun
  * satu akses sales; endpoint gudang lama (admin/warehouse-users)
@@ -364,6 +371,85 @@ class EmployeeController extends Controller
         return ApiResponse::success([
             'message' => 'Password akun karyawan berhasil direset dan seluruh sesi aktif telah dicabut.',
         ]);
+    }
+
+    /**
+     * Reset sesi login karyawan milik toko administrator yang sedang
+     * login, tanpa mengubah data akun maupun passwordnya.
+     *
+     * Seluruh token Sanctum karyawan dicabut dan sesi webnya
+     * diinvalidasi: SESSION_DRIVER=database (default .env.example
+     * dan server), jadi baris `sessions` milik karyawan dihapus;
+     * `auth_version` juga dinaikkan agar sesi web/token mana pun
+     * yang masih membawa versi lama ditolak middleware
+     * auth.session_valid (401 SESSION_REPLACED) walau baris sesinya
+     * tidak terhapus. Karyawan bisa langsung login lagi dengan
+     * password yang sama dan kunci login satu perangkatnya lepas.
+     *
+     * Karyawan toko lain dan administrator lain tidak ditemukan
+     * (404, konsisten endpoint karyawan lain). Admin utama tidak
+     * bisa mereset sesinya sendiri lewat endpoint ini (422).
+     */
+    public function resetSession(Request $request, int $id): JsonResponse
+    {
+        /** @var User $actor */
+        $actor = $request->user();
+
+        if ($id === (int) $actor->id) {
+            return ApiResponse::error(
+                'SELF_SESSION_RESET_FORBIDDEN',
+                'Admin utama tidak bisa mereset sesi loginnya sendiri lewat endpoint ini. Gunakan logout untuk keluar dari sesi Anda.',
+                422,
+            );
+        }
+
+        $result = DB::transaction(function () use ($id, $actor, $request): array {
+            $user = $this->employeeQuery($actor)->lockForUpdate()->findOrFail($id);
+
+            $revokedTokenCount = $user->tokens()->count();
+            $revokedWebSessionCount = Schema::hasTable('sessions')
+                ? DB::table('sessions')->where('user_id', $user->id)->count()
+                : 0;
+
+            // Password dan data akun tidak disentuh; hanya versi
+            // sesi internal yang naik agar sesi lama tidak berlaku.
+            $user->auth_version = ((int) $user->auth_version) + 1;
+            $user->save();
+
+            $this->loginLock->revokeAllSessions($user);
+
+            AuditLog::query()->create([
+                'store_id' => $actor->store_id,
+                'actor_id' => $actor->id,
+                'target_id' => $user->id,
+                'target_type' => 'user',
+                'entity_id' => $user->id,
+                'action' => 'employee.session_reset',
+                'changes' => [
+                    'sessions_revoked' => true,
+                    'revoked_token_count' => $revokedTokenCount,
+                    'revoked_web_session_count' => $revokedWebSessionCount,
+                    'actor' => [
+                        'id' => (int) $actor->id,
+                        'name' => $actor->name,
+                        'username' => $actor->username,
+                    ],
+                    'target' => $this->snapshot($user),
+                    'reset_at' => now()->toIso8601String(),
+                ],
+                'ip_address' => $request->ip(),
+                'user_agent' => $request->userAgent(),
+            ]);
+
+            return [
+                'message' => "Sesi login karyawan \"{$user->name}\" ({$user->username}) berhasil direset. Seluruh perangkatnya telah dikeluarkan dan karyawan bisa login lagi dengan password yang sama.",
+                'user' => $user->toApiArray(),
+                'revoked_token_count' => $revokedTokenCount,
+                'revoked_web_session_count' => $revokedWebSessionCount,
+            ];
+        });
+
+        return ApiResponse::success($result);
     }
 
     /**
