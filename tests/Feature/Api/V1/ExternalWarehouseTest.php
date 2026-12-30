@@ -570,25 +570,46 @@ class ExternalWarehouseTest extends TestCase
         $otherExternal = $this->makeExternal('Gudang Lain');
         [, $token] = $this->makeAdminGudang($external, 'ag_belakang2');
 
-        $product = $this->makeProduct('OCT-600', 12);
-        $this->setLocationStock($product, [$storeLocation->id => 12]);
+        $product = $this->makeProduct('OCT-600', 19);
+        $this->setLocationStock($product, [
+            $storeLocation->id => 12,
+            $external->id => 7,
+        ]);
 
-        // Tambah barang ke gudangnya: pindahan dari store (store
-        // 12 -> 5, gudang luar 7, total agregat tetap 12), tanpa harga.
-        $created = $this->as($token)
+        // Admin gudang tidak bisa menambah item sendiri, termasuk
+        // lewat API langsung. Item baru masuk lewat kiriman supplier
+        // Admin Utama lalu checklist penerimaan.
+        $newProduct = $this->makeProduct('OCT-601', 5);
+        $this->setLocationStock($newProduct, [$storeLocation->id => 5]);
+        $this->as($token)
             ->postJson('/api/v1/admin-gudang/products', [
-                'product_id' => $product->id,
+                'product_id' => $newProduct->id,
                 'quantity_pieces' => 7,
             ])
-            ->assertCreated()
-            ->assertJsonPath('data.product.quantity_pieces', 7)
-            ->assertJsonMissingPath('data.product.selling_price_piece')
-            ->assertJsonMissingPath('data.product.latest_cost_piece');
+            ->assertStatus(410)
+            ->assertJsonPath('error.code', 'ADMIN_GUDANG_ADD_PRODUCT_FORBIDDEN');
+        $this->assertNull($this->locationRow($newProduct, $external));
+        $this->as($token)
+            ->patchJson("/api/v1/admin-gudang/products/{$newProduct->id}", [
+                'quantity_pieces' => 7,
+            ])
+            ->assertStatus(422)
+            ->assertJsonPath('error.code', 'PRODUCT_NOT_IN_STOCK_LOCATION');
+        $this->assertNull($this->locationRow($newProduct, $external));
+
+        // Daftar hanya item yang sudah ada di gudangnya, tanpa harga.
+        $this->as($token)
+            ->getJson('/api/v1/admin-gudang/products')
+            ->assertOk()
+            ->assertJsonPath('data.items.0.quantity_pieces', 7)
+            ->assertJsonMissingPath('data.items.0.selling_price_piece')
+            ->assertJsonMissingPath('data.items.0.latest_cost_piece')
+            ->assertJsonCount(1, 'data.items');
         $this->assertSame(19, (int) $product->fresh()->sellable_stock);
         $this->assertSame(12, (int) $this->locationRow($product, $storeLocation)->quantity_pieces);
         $this->assertSame(7, (int) $this->locationRow($product, $external)->quantity_pieces);
 
-        // Edit qty naik mengambil selisih dari store + tolak harga.
+        // Edit qty item existing naik sebagai koreksi + tolak harga.
         $this->as($token)
             ->patchJson("/api/v1/admin-gudang/products/{$product->id}", [
                 'quantity_pieces' => 9,

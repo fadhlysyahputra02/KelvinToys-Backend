@@ -18,7 +18,7 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 
 /**
- * Koreksi qty gudang luar oleh admin_gudang terikat: naik/turun
+ * Koreksi qty item existing gudang luar oleh admin_gudang: naik/turun
  * langsung hanya mengubah gudang itu + total agregat, Store tidak
  * berubah, wajib notifikasi admin utama + log narasi. Tidak boleh
  * di bawah reservasi pesanan/hold/mutasi. Tanpa harga/modal.
@@ -50,6 +50,9 @@ class AdminGudangProductController extends Controller
 
         $query = Product::query()
             ->where('is_active', true)
+            ->whereHas('stockLocationRows', function ($q) use ($location): void {
+                $q->where('stock_location_id', $location->id);
+            })
             ->with('stockLocationRows');
 
         if (! empty($validated['has_stock'])) {
@@ -106,33 +109,17 @@ class AdminGudangProductController extends Controller
     }
 
     /**
-     * Tambahkan barang (yang sudah ada di katalog store) ke gudang luar
-     * ini dengan qty awal, dipindahkan dari stok tersedia store.
-     * Barang yang sudah ada di gudang ini ditolak; gunakan PATCH untuk
-     * mengubah qty-nya.
+     * Admin gudang tidak bisa menambah item sendiri. Item baru masuk
+     * gudang hanya lewat kiriman supplier Admin Utama lalu checklist
+     * penerimaan; endpoint lama ditutup agar tidak bisa bypass API.
      */
     public function store(Request $request): JsonResponse
     {
-        $validated = $this->validateQtyPayload($request, requireProduct: true);
-
-        /** @var User $actor */
-        $actor = $request->user();
-        $location = $this->actorLocation($actor);
-        if ($location === null) {
-            return $this->locationForbidden();
-        }
-
-        $result = $this->setQuantity(
-            actor: $actor,
-            location: $location,
-            productId: (int) $validated['product_id'],
-            quantityPieces: (int) $validated['quantity_pieces'],
-            reason: $validated['reason'] ?? null,
-            mustNotExist: true,
-            request: $request,
+        return ApiResponse::error(
+            'ADMIN_GUDANG_ADD_PRODUCT_FORBIDDEN',
+            'Admin gudang tidak bisa menambah item sendiri. Item baru masuk lewat kiriman supplier Admin Utama.',
+            410,
         );
-
-        return $this->respondSetQuantity($result, $location, 201);
     }
 
     public function update(Request $request, int $id): JsonResponse
@@ -152,7 +139,7 @@ class AdminGudangProductController extends Controller
             productId: $id,
             quantityPieces: (int) $validated['quantity_pieces'],
             reason: $validated['reason'] ?? null,
-            mustNotExist: false,
+            mustExist: true,
             request: $request,
         );
 
@@ -193,29 +180,28 @@ class AdminGudangProductController extends Controller
         return $request->validate(['product_id'=>$requireProduct?['required','integer','min:1']:['prohibited'],'quantity_pieces'=>['required','integer','min:0','max:100000000'],'reason'=>['nullable','string','min:3','max:500'],'name'=>['prohibited'],'item_code'=>['prohibited'],'pieces_per_box'=>['prohibited'],'selling_price_piece'=>['prohibited'],'selling_price_box'=>['prohibited'],'latest_cost_piece'=>['prohibited'],'cost'=>['prohibited'],'is_active'=>['prohibited'],'stock_location_id'=>['prohibited']]);
     }
     /** Koreksi qty absolut gudang ini saja; Store tidak berubah. */
-    private function setQuantity(User $actor, StockLocation $location, int $productId, int $quantityPieces, ?string $reason, bool $mustNotExist, Request $request): array
+    private function setQuantity(User $actor, StockLocation $location, int $productId, int $quantityPieces, ?string $reason, bool $mustExist, Request $request): array
     {
-        return DB::transaction(function () use ($actor,$location,$productId,$quantityPieces,$reason,$mustNotExist,$request): array {
+        return DB::transaction(function () use ($actor,$location,$productId,$quantityPieces,$reason,$mustExist,$request): array {
             $product = Product::query()->where('is_active', true)->lockForUpdate()->find($productId);
             if ($product === null) return ['error'=>['NOT_FOUND','Barang tidak ditemukan atau nonaktif.',404,[]]];
             $this->locations->ensureProductRows($product);
             $row = ProductStockLocation::withoutGlobalScopes()->where('product_id',$product->id)->where('stock_location_id',$location->id)->lockForUpdate()->first();
-            if ($mustNotExist && $row !== null) return ['error'=>['PRODUCT_ALREADY_IN_STOCK_LOCATION',"Barang {$product->item_code} sudah ada di {$location->label()}. Gunakan ubah qty.",422,['quantity_pieces'=>(int)$row->quantity_pieces]]];
+            if ($mustExist && $row === null) return ['error'=>['PRODUCT_NOT_IN_STOCK_LOCATION',"Barang {$product->item_code} belum ada di {$location->label()}. Item baru masuk lewat kiriman supplier Admin Utama.",422,[]]];
             $held = $this->locations->heldPiecesAtLocation((int)$product->id,(int)$location->id);
-            $booked = ($row ? (int)$row->reserved_pieces + (int)($row->transfer_reserved_pieces ?? 0) : 0) + $held;
-            if ($quantityPieces < $booked) return ['error'=>['STOCK_LOCATION_QTY_BELOW_BOOKED','Qty tidak boleh di bawah stok ter-reservasi/ter-hold/mutasi di gudang ini.',422,['reserved_pieces'=>$row?(int)$row->reserved_pieces:0,'held_pieces'=>$held,'transfer_reserved_pieces'=>$row?(int)($row->transfer_reserved_pieces??0):0]]];
-            $before = $row ? (int)$row->quantity_pieces : 0; $delta = $quantityPieces - $before;
+            $booked = (int) $row->reserved_pieces + (int) ($row->transfer_reserved_pieces ?? 0) + $held;
+            if ($quantityPieces < $booked) return ['error'=>['STOCK_LOCATION_QTY_BELOW_BOOKED','Qty tidak boleh di bawah stok ter-reservasi/ter-hold/mutasi di gudang ini.',422,['reserved_pieces'=>(int)$row->reserved_pieces,'held_pieces'=>$held,'transfer_reserved_pieces'=>(int)($row->transfer_reserved_pieces??0)]]];
+            $before = (int) $row->quantity_pieces; $delta = $quantityPieces - $before;
             $storeLoc = $this->locations->ensureStoreLocation((int)$actor->store_id); $storeBefore = $this->storePhysicalPieces($product,$storeLoc);
             $reasonText = $reason !== null && trim($reason) !== '' ? trim($reason) : "Koreksi qty {$location->label()} oleh {$actor->name}";
-            if ($row === null) $row = ProductStockLocation::withoutGlobalScopes()->create(['store_id'=>(int)$actor->store_id,'product_id'=>(int)$product->id,'stock_location_id'=>(int)$location->id,'quantity_pieces'=>$quantityPieces,'reserved_pieces'=>0,'transfer_reserved_pieces'=>0]);
-            else { $row->quantity_pieces=$quantityPieces; $row->save(); }
+            $row->quantity_pieces=$quantityPieces; $row->save();
             if ($delta !== 0) {
                 $agg=(int)$product->sellable_stock; $product->sellable_stock=$agg+$delta; $product->has_stock_history=true; $product->inventory_revision=((int)($product->inventory_revision??1))+1; $product->version=((int)$product->version)+1;
                 StockMovement::query()->create(['product_id'=>$product->id,'stock_location_id'=>$location->id,'from_stock_location_id'=>$delta<0?(int)$location->id:null,'to_stock_location_id'=>$delta>0?(int)$location->id:null,'item_code_snapshot'=>$product->item_code,'product_name_snapshot'=>$product->name,'stock_bucket'=>StockMovement::BUCKET_SELLABLE,'movement_type'=>'external_warehouse_correction','quantity_delta'=>$delta,'balance_before'=>$agg,'balance_after'=>$agg+$delta,'location_balance_before'=>$before,'location_balance_after'=>$quantityPieces,'reserved_before'=>(int)$row->reserved_pieces,'reserved_after'=>(int)$row->reserved_pieces,'reference_type'=>'stock_location','reference_id'=>$location->id,'actor_id'=>$actor->id,'notes'=>"{$actor->name} mengoreksi stok {$product->name} ({$product->item_code}) di {$location->label()} dari {$before} menjadi {$quantityPieces} pcs; stok Store tidak berubah. Alasan: {$reasonText}"]);
                 InventoryBroadcaster::dispatchAfterCommit($product->id,(int)$product->inventory_revision,'external_warehouse_correction');
             }
             $product->save();
-            AuditLog::query()->create(['store_id'=>$actor->store_id,'actor_id'=>$actor->id,'target_type'=>'product','entity_id'=>$product->id,'action'=>$mustNotExist?'external_warehouse_stock.added':'external_warehouse_stock.updated','changes'=>['stock_location_id'=>(int)$location->id,'quantity_before'=>$before,'quantity_after'=>$quantityPieces,'delta_pieces'=>$delta,'store_quantity_before'=>$storeBefore,'store_quantity_after'=>$storeBefore,'reason'=>$reason],'ip_address'=>$request->ip(),'user_agent'=>$request->userAgent()]);
+            AuditLog::query()->create(['store_id'=>$actor->store_id,'actor_id'=>$actor->id,'target_type'=>'product','entity_id'=>$product->id,'action'=>'external_warehouse_stock.updated','changes'=>['stock_location_id'=>(int)$location->id,'quantity_before'=>$before,'quantity_after'=>$quantityPieces,'delta_pieces'=>$delta,'store_quantity_before'=>$storeBefore,'store_quantity_after'=>$storeBefore,'reason'=>$reason],'ip_address'=>$request->ip(),'user_agent'=>$request->userAgent()]);
             $product->load('stockLocationRows');
             return ['product'=>$product,'quantity_before'=>$before,'quantity_after'=>$quantityPieces,'delta'=>$delta,'store_quantity_before'=>$storeBefore,'store_quantity_after'=>$storeBefore,'transfer_id'=>null];
         });
