@@ -40,7 +40,9 @@ class StockTransferOrderFlowTest extends TestCase{
  }
  public function test_mutation_reserved_handover_no_deduction_receipt_moves_and_history():void{
   $a=$this->product('MUT-1',10,30);$b=$this->product('MUT-2',0,10);
-  $this->as($this->agToken)->postJson('/api/v1/stock-transfer-orders/mutations',['warehouse_stock_location_id'=>$this->external->id,'items'=>[['product_id'=>$a->id,'quantity_pieces'=>1]]])->assertForbidden();
+  // Admin gudang tetap tidak bisa mendaftarkan kiriman supplier.
+  $this->as($this->agToken)->postJson('/api/v1/stock-transfer-orders/supplier-inbounds',['warehouse_stock_location_id'=>$this->external->id,'items'=>[['product_id'=>$a->id,'quantity_pieces'=>1]]])->assertForbidden();
+  $this->as($this->agToken)->postJson('/api/v1/stock-transfer-orders',['type'=>'supplier_inbound','warehouse_stock_location_id'=>$this->external->id,'items'=>[['product_id'=>$a->id,'quantity_pieces'=>1]]])->assertForbidden();
   $r=$this->as($this->adminToken)->postJson('/api/v1/stock-transfer-orders/mutations',['warehouse_stock_location_id'=>$this->external->id,'items'=>[['product_id'=>$a->id,'quantity_pieces'=>12],['product_id'=>$b->id,'quantity_pieces'=>4]]])->assertCreated()->assertJsonPath('data.status','awaiting_handover');
   $id=$r->json('data.id');$ia=collect($r->json('data.items'))->firstWhere('product_id',$a->id);$ib=collect($r->json('data.items'))->firstWhere('product_id',$b->id);
   $this->assertSame(30,$this->qty($a,$this->external));
@@ -56,15 +58,29 @@ class StockTransferOrderFlowTest extends TestCase{
   $this->assertSame(1,$this->notif($this->ag,'stock_transfer_order.mutation_received'));
   foreach([$this->adminToken,$this->agToken] as $t)$this->as($t)->getJson('/api/v1/stock-transfer-orders?type=warehouse_to_store')->assertOk()->assertJsonCount(1,'data.items')->assertJsonPath('data.items.0.status','completed');
  }
- public function test_admin_gudang_correction_up_down_delete_notifies_store_unchanged_and_legacy_closed():void{
+ public function test_admin_gudang_correction_up_down_but_cannot_delete_row_or_zero_qty():void{
   $a=$this->product('COR-1',10,5);
   $this->as($this->agToken)->patchJson("/api/v1/admin-gudang/products/{$a->id}",['quantity_pieces'=>9,'reason'=>'Hasil opname'])->assertOk();
   $this->assertSame(9,$this->qty($a,$this->external));$this->assertSame(10,$this->qty($a,$this->storeLoc));$this->assertSame(19,(int)$a->fresh()->sellable_stock);
   $this->as($this->agToken)->patchJson("/api/v1/admin-gudang/products/{$a->id}",['quantity_pieces'=>3,'reason'=>'Koreksi rusak'])->assertOk();
   $this->assertSame(13,(int)$a->fresh()->sellable_stock);$this->assertGreaterThanOrEqual(2,$this->notif($this->admin,'external_warehouse_stock.changed'));
   $this->assertTrue(StockMovement::withoutGlobalScopes()->where('product_id',$a->id)->where('movement_type','external_warehouse_correction')->exists());
-  $this->as($this->agToken)->deleteJson("/api/v1/admin-gudang/products/{$a->id}")->assertOk()->assertJsonPath('data.returned_to_store_quantity_pieces',0);
-  $this->assertSame(10,(int)$a->fresh()->sellable_stock);$this->assertSame(10,$this->qty($a,$this->storeLoc));
+  // Hapus baris ditutup 410 dan koreksi ke 0 ditolak 422: baris
+  // dan qty tetap ada (bypass API langsung pun gagal).
+  $this->as($this->agToken)->deleteJson("/api/v1/admin-gudang/products/{$a->id}")->assertStatus(410)->assertJsonPath('error.code','ADMIN_GUDANG_DELETE_ROW_FORBIDDEN');
+  $this->as($this->agToken)->patchJson("/api/v1/admin-gudang/products/{$a->id}",['quantity_pieces'=>0])->assertStatus(422)->assertJsonPath('error.code','ADMIN_GUDANG_QTY_ZERO_FORBIDDEN');
+  $this->assertSame(3,$this->qty($a,$this->external));$this->assertSame(13,(int)$a->fresh()->sellable_stock);$this->assertSame(10,$this->qty($a,$this->storeLoc));
+  // Turun sampai minimal 1 boleh; ke 0 tetap tidak.
+  $this->as($this->agToken)->patchJson("/api/v1/admin-gudang/products/{$a->id}",['quantity_pieces'=>1])->assertOk();
+  $this->as($this->agToken)->patchJson("/api/v1/admin-gudang/products/{$a->id}",['quantity_pieces'=>0])->assertStatus(422)->assertJsonPath('error.code','ADMIN_GUDANG_QTY_ZERO_FORBIDDEN');
+  $this->assertSame(1,$this->qty($a,$this->external));
+  // Baris existing qty 0 boleh dinaikkan (target 0 tetap ditolak).
+  $c=$this->product('COR-0',0,0);
+  $this->as($this->agToken)->patchJson("/api/v1/admin-gudang/products/{$c->id}",['quantity_pieces'=>0])->assertStatus(422)->assertJsonPath('error.code','ADMIN_GUDANG_QTY_ZERO_FORBIDDEN');
+  $this->as($this->agToken)->patchJson("/api/v1/admin-gudang/products/{$c->id}",['quantity_pieces'=>4])->assertOk();
+  $this->assertSame(4,$this->qty($c,$this->external));
+  $this->as($this->agToken)->deleteJson("/api/v1/admin-gudang/products/{$c->id}")->assertStatus(410)->assertJsonPath('error.code','ADMIN_GUDANG_DELETE_ROW_FORBIDDEN');
+  $this->assertSame(4,$this->qty($c,$this->external));
   $this->as($this->adminToken)->postJson('/api/v1/admin/inventory/transfers',['product_id'=>$a->id,'to_stock_location_id'=>$this->external->id,'quantity_pieces'=>1,'reason'=>'lama'])->assertStatus(410)->assertJsonPath('error.code','TRANSFER_FLOW_CHANGED');
   $this->as($this->agToken)->postJson('/api/v1/warehouse-transfer-requests',['product_id'=>$a->id,'quantity_pieces'=>1])->assertStatus(410);
  }
@@ -75,5 +91,100 @@ class StockTransferOrderFlowTest extends TestCase{
   $this->as($this->adminToken)->postJson('/api/v1/stock-transfer-orders/mutations',['warehouse_stock_location_id'=>$this->external->id,'items'=>[['product_id'=>$a->id,'quantity_pieces'=>1]]])->assertStatus(422);
   $this->as($this->adminToken)->postJson('/api/v1/stock-transfer-orders/'.$r->json('data.id').'/cancel')->assertOk()->assertJsonPath('data.status','cancelled');
   $this->assertSame(0,(int)ProductStockLocation::withoutGlobalScopes()->where('product_id',$a->id)->where('stock_location_id',$this->external->id)->value('transfer_reserved_pieces'));
+ }
+
+ public function test_admin_gudang_creates_multi_item_mutation_only_from_own_warehouse_full_flow():void{
+  $a=$this->product('AGM-1',10,30);$b=$this->product('AGM-2',0,10);$noStock=$this->product('AGM-3',5,0);
+  $otherExternal=StockLocation::withoutGlobalScopes()->create(['store_id'=>$this->store->id,'type'=>'external','name'=>'CC-99','is_active'=>true]);
+  $otherAg=User::factory()->adminGudang($otherExternal->id)->inStore($this->store)->create(['name'=>'Admin Gudang Lain','username'=>'ag_lain']);
+  $otherAgToken=$otherAg->createToken('ag2')->plainTextToken;
+  $storeB=Store::query()->create(['name'=>'Toko B','is_active'=>true]);
+  $externalB=StockLocation::withoutGlobalScopes()->create(['store_id'=>$storeB->id,'type'=>'external','name'=>'CC-B','is_active'=>true]);
+  // Gudang lain satu toko, gudang toko lain, item tanpa stok tersedia
+  // di gudangnya, dan qty melebihi tersedia: semua ditolak.
+  $this->as($this->agToken)->postJson('/api/v1/stock-transfer-orders/mutations',['warehouse_stock_location_id'=>$otherExternal->id,'items'=>[['product_id'=>$a->id,'quantity_pieces'=>1]]])->assertForbidden()->assertJsonPath('error.code','ADMIN_GUDANG_WAREHOUSE_FORBIDDEN');
+  $this->as($this->agToken)->postJson('/api/v1/stock-transfer-orders/mutations',['warehouse_stock_location_id'=>$externalB->id,'items'=>[['product_id'=>$a->id,'quantity_pieces'=>1]]])->assertForbidden()->assertJsonPath('error.code','ADMIN_GUDANG_WAREHOUSE_FORBIDDEN');
+  $this->as($this->agToken)->postJson('/api/v1/stock-transfer-orders/mutations',['warehouse_stock_location_id'=>$this->external->id,'items'=>[['product_id'=>$noStock->id,'quantity_pieces'=>1]]])->assertStatus(422)->assertJsonPath('error.code','INSUFFICIENT_AVAILABLE_STOCK');
+  $this->as($this->agToken)->postJson('/api/v1/stock-transfer-orders/mutations',['warehouse_stock_location_id'=>$this->external->id,'items'=>[['product_id'=>$a->id,'quantity_pieces'=>31]]])->assertStatus(422)->assertJsonPath('error.code','INSUFFICIENT_AVAILABLE_STOCK');
+  // Buat multi-item dari gudang tugasnya (gudang asal boleh kosong,
+  // server memakai ikatan admin gudang) -> admin utama ternotifikasi,
+  // qty ter-reservasi anti oversell, stok fisik belum bergerak.
+  $r=$this->as($this->agToken)->postJson('/api/v1/stock-transfer-orders/mutations',['items'=>[['product_id'=>$a->id,'quantity_pieces'=>12],['product_id'=>$b->id,'quantity_pieces'=>4]]])->assertCreated()->assertJsonPath('data.type','warehouse_to_store')->assertJsonPath('data.status','awaiting_handover')->assertJsonPath('data.from_stock_location_id',$this->external->id)->assertJsonPath('data.created_by.id',$this->ag->id);
+  $id=$r->json('data.id');$ia=collect($r->json('data.items'))->firstWhere('product_id',$a->id);$ib=collect($r->json('data.items'))->firstWhere('product_id',$b->id);
+  $this->assertSame(1,$this->notif($this->admin,'stock_transfer_order.mutation_requested'));
+  $this->assertSame(30,$this->qty($a,$this->external));$this->assertSame(10,$this->qty($a,$this->storeLoc));
+  $this->assertSame(12,(int)ProductStockLocation::withoutGlobalScopes()->where('product_id',$a->id)->where('stock_location_id',$this->external->id)->value('transfer_reserved_pieces'));
+  // Reservasi menahan mutasi lain yang akan oversell.
+  $this->as($this->adminToken)->postJson('/api/v1/stock-transfer-orders/mutations',['warehouse_stock_location_id'=>$this->external->id,'items'=>[['product_id'=>$a->id,'quantity_pieces'=>19]]])->assertStatus(422)->assertJsonPath('error.code','INSUFFICIENT_AVAILABLE_STOCK');
+  // Admin gudang gudang lain tidak melihat dan tidak bisa handover.
+  $this->as($otherAgToken)->getJson("/api/v1/stock-transfer-orders/{$id}")->assertNotFound();
+  $this->as($otherAgToken)->postJson("/api/v1/stock-transfer-orders/{$id}/handover",['items'=>[['item_id'=>$ia['id'],'quantity_pieces'=>12],['item_id'=>$ib['id'],'quantity_pieces'=>4]]])->assertNotFound();
+  $this->as($otherAgToken)->postJson("/api/v1/stock-transfer-orders/{$id}/cancel")->assertNotFound();
+  // Checklist penyerahan admin gudang pembuat: stok belum bergerak,
+  // admin utama ternotifikasi; sesudah itu pembuat tidak bisa batal.
+  $this->as($this->agToken)->postJson("/api/v1/stock-transfer-orders/{$id}/handover",['items'=>[['item_id'=>$ia['id'],'quantity_pieces'=>11],['item_id'=>$ib['id'],'quantity_pieces'=>4]]])->assertOk()->assertJsonPath('data.status','awaiting_receipt')->assertJsonPath('data.handed_over_by.id',$this->ag->id);
+  $this->assertSame(30,$this->qty($a,$this->external));$this->assertSame(10,$this->qty($a,$this->storeLoc));
+  $this->assertSame(1,$this->notif($this->admin,'stock_transfer_order.handed_over'));
+  $this->as($this->agToken)->postJson("/api/v1/stock-transfer-orders/{$id}/cancel")->assertStatus(422)->assertJsonPath('error.code','INVALID_TRANSFER_STATUS');
+  // Admin gudang tidak bisa submit penerimaan Store; admin utama
+  // menerima -> stok bergerak tepat sekali, admin gudang ternotifikasi.
+  $this->as($this->agToken)->postJson("/api/v1/stock-transfer-orders/{$id}/receive",['items'=>[['item_id'=>$ia['id'],'quantity_pieces'=>11],['item_id'=>$ib['id'],'quantity_pieces'=>4]]])->assertForbidden();
+  $done=$this->as($this->adminToken)->postJson("/api/v1/stock-transfer-orders/{$id}/receive",['items'=>[['item_id'=>$ia['id'],'quantity_pieces'=>11],['item_id'=>$ib['id'],'quantity_pieces'=>4]]])->assertOk()->assertJsonPath('data.status','completed')->assertJsonPath('data.received_by.id',$this->admin->id);
+  $this->assertSame(19,$this->qty($a,$this->external));$this->assertSame(21,$this->qty($a,$this->storeLoc));$this->assertSame(40,(int)$a->fresh()->sellable_stock);
+  $this->assertSame(6,$this->qty($b,$this->external));$this->assertSame(4,$this->qty($b,$this->storeLoc));
+  $this->assertSame(0,(int)ProductStockLocation::withoutGlobalScopes()->where('product_id',$a->id)->where('stock_location_id',$this->external->id)->value('transfer_reserved_pieces'));
+  $this->assertSame(1,$this->notif($this->ag,'stock_transfer_order.mutation_received'));
+  $this->assertStringContainsString('Dibuat oleh Admin Gudang',$done->json('data.narrative'));
+  $this->assertStringContainsString('diserahkan oleh Admin Gudang',$done->json('data.narrative'));
+  $this->assertStringContainsString('diterima oleh Admin Utama',$done->json('data.narrative'));
+  // Submit ulang tidak menggerakkan stok lagi; selesai tidak bisa batal.
+  $this->as($this->adminToken)->postJson("/api/v1/stock-transfer-orders/{$id}/receive",['items'=>[['item_id'=>$ia['id'],'quantity_pieces'=>11],['item_id'=>$ib['id'],'quantity_pieces'=>4]]])->assertStatus(422);
+  $this->assertSame(19,$this->qty($a,$this->external));$this->assertSame(21,$this->qty($a,$this->storeLoc));
+  $this->as($this->adminToken)->postJson("/api/v1/stock-transfer-orders/{$id}/cancel")->assertStatus(422);
+  $this->as($this->agToken)->postJson("/api/v1/stock-transfer-orders/{$id}/cancel")->assertStatus(422);
+ }
+ public function test_mutation_cancel_rules_creator_admin_and_notifications():void{
+  $a=$this->product('AGC-1',0,20);
+  // Pembuat admin gudang batal sebelum penyerahan: reservasi lepas,
+  // admin utama ternotifikasi, pelaku tercatat.
+  $r=$this->as($this->agToken)->postJson('/api/v1/stock-transfer-orders',['type'=>'warehouse_to_store','warehouse_stock_location_id'=>$this->external->id,'items'=>[['product_id'=>$a->id,'quantity_pieces'=>5]]])->assertCreated();
+  $id=$r->json('data.id');
+  $this->as($this->agToken)->postJson("/api/v1/stock-transfer-orders/{$id}/cancel")->assertOk()->assertJsonPath('data.status','cancelled')->assertJsonPath('data.cancelled_by.id',$this->ag->id);
+  $this->assertSame(0,(int)ProductStockLocation::withoutGlobalScopes()->where('product_id',$a->id)->where('stock_location_id',$this->external->id)->value('transfer_reserved_pieces'));
+  $this->assertSame(20,$this->qty($a,$this->external));
+  $this->assertSame(1,$this->notif($this->admin,'stock_transfer_order.cancelled'));
+  $this->as($this->agToken)->postJson("/api/v1/stock-transfer-orders/{$id}/cancel")->assertStatus(422);
+  // Mutasi buatan admin utama: admin gudang (bukan pembuat) tidak
+  // bisa batal walau sebelum penyerahan; admin utama bisa batal
+  // sesudah penyerahan sebelum selesai, admin gudang ternotifikasi.
+  $r2=$this->as($this->adminToken)->postJson('/api/v1/stock-transfer-orders/mutations',['warehouse_stock_location_id'=>$this->external->id,'items'=>[['product_id'=>$a->id,'quantity_pieces'=>6]]])->assertCreated();
+  $id2=$r2->json('data.id');$item2=$r2->json('data.items.0');
+  $this->as($this->agToken)->postJson("/api/v1/stock-transfer-orders/{$id2}/cancel")->assertForbidden();
+  $this->as($this->agToken)->postJson("/api/v1/stock-transfer-orders/{$id2}/handover",['items'=>[['item_id'=>$item2['id'],'quantity_pieces'=>6]]])->assertOk();
+  $this->as($this->adminToken)->postJson("/api/v1/stock-transfer-orders/{$id2}/cancel")->assertOk()->assertJsonPath('data.status','cancelled')->assertJsonPath('data.cancelled_by.id',$this->admin->id);
+  $this->assertSame(0,(int)ProductStockLocation::withoutGlobalScopes()->where('product_id',$a->id)->where('stock_location_id',$this->external->id)->value('transfer_reserved_pieces'));
+  $this->assertSame(20,$this->qty($a,$this->external));$this->assertSame(0,$this->qty($a,$this->storeLoc));
+  $this->assertSame(1,$this->notif($this->ag,'stock_transfer_order.cancelled'));
+ }
+
+ public function test_supplier_inbound_not_limited_by_existing_warehouse_stock_but_mutation_is():void{
+  // Kirim ke Gudang Luar (supplier) tidak dibatasi stok existing:
+  // stok gudang 2 pcs, kiriman direncanakan 1000 pcs tetap diterima
+  // backend; stok tercatat sebesar qty checklist penerimaan.
+  $a=$this->product('SUP-BIG',0,2);
+  $r=$this->as($this->adminToken)->postJson('/api/v1/stock-transfer-orders/supplier-inbounds',['warehouse_stock_location_id'=>$this->external->id,'items'=>[['product_id'=>$a->id,'quantity_pieces'=>1000]]])->assertCreated()->assertJsonPath('data.status','awaiting_receipt');
+  $item=$r->json('data.items.0');
+  $this->assertSame(2,$this->qty($a,$this->external));
+  $this->as($this->agToken)->postJson('/api/v1/stock-transfer-orders/'.$r->json('data.id').'/receive',['items'=>[['item_id'=>$item['id'],'quantity_pieces'=>999]]])->assertOk()->assertJsonPath('data.status','completed');
+  $this->assertSame(1001,$this->qty($a,$this->external));$this->assertSame(0,$this->qty($a,$this->storeLoc));
+  // Sebaliknya Mutasi ke Store tetap dibatasi stok tersedia gudang
+  // asal (validasi frontend saat mengetik hanya bantuan; backend
+  // menolak melebihi tersedia untuk admin utama maupun admin gudang).
+  $b=$this->product('MUT-LIM',50,3);
+  $this->as($this->adminToken)->postJson('/api/v1/stock-transfer-orders/mutations',['warehouse_stock_location_id'=>$this->external->id,'items'=>[['product_id'=>$b->id,'quantity_pieces'=>4]]])->assertStatus(422)->assertJsonPath('error.code','INSUFFICIENT_AVAILABLE_STOCK')->assertJsonPath('error.details.available_pieces',3);
+  $this->as($this->agToken)->postJson('/api/v1/stock-transfer-orders/mutations',['warehouse_stock_location_id'=>$this->external->id,'items'=>[['product_id'=>$b->id,'quantity_pieces'=>4]]])->assertStatus(422)->assertJsonPath('error.code','INSUFFICIENT_AVAILABLE_STOCK')->assertJsonPath('error.details.available_pieces',3);
+  // Tepat sebesar tersedia boleh, lalu reservasi menahan sisanya.
+  $this->as($this->agToken)->postJson('/api/v1/stock-transfer-orders/mutations',['warehouse_stock_location_id'=>$this->external->id,'items'=>[['product_id'=>$b->id,'quantity_pieces'=>3]]])->assertCreated();
+  $this->as($this->agToken)->postJson('/api/v1/stock-transfer-orders/mutations',['warehouse_stock_location_id'=>$this->external->id,'items'=>[['product_id'=>$b->id,'quantity_pieces'=>1]]])->assertStatus(422)->assertJsonPath('error.details.available_pieces',0);
  }
 }

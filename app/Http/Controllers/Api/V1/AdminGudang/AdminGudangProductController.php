@@ -22,6 +22,9 @@ use Illuminate\Support\Facades\DB;
  * langsung hanya mengubah gudang itu + total agregat, Store tidak
  * berubah, wajib notifikasi admin utama + log narasi. Tidak boleh
  * di bawah reservasi pesanan/hold/mutasi. Tanpa harga/modal.
+ * Admin gudang tidak boleh menghapus baris stok maupun mengoreksi
+ * qty menjadi 0; baris ber-qty minimal disisakan 1 pcs, baris
+ * existing qty 0 boleh dinaikkan.
  */
 class AdminGudangProductController extends Controller
 {
@@ -146,34 +149,18 @@ class AdminGudangProductController extends Controller
         return $this->respondSetQuantity($result, $location, 200);
     }
 
-    /** Hapus baris = koreksi qty ke 0 (Store tidak berubah), lalu baris dihapus. */
+    /**
+     * Admin gudang tidak dapat menghapus baris stok gudangnya.
+     * Endpoint lama ditutup eksplisit agar tidak bisa bypass API;
+     * qty hanya boleh dikoreksi naik/turun lewat PATCH (tidak ke 0).
+     */
     public function destroy(Request $request, int $id): JsonResponse
     {
-        $actor = $request->user(); $location = $this->actorLocation($actor);
-        if ($location === null) return $this->locationForbidden();
-        $result = DB::transaction(function () use ($actor, $location, $id, $request): array {
-            $product = Product::query()->lockForUpdate()->find($id);
-            if ($product === null) return ['error' => ['NOT_FOUND', 'Barang tidak ditemukan.', 404, []]];
-            $this->locations->ensureProductRows($product);
-            $row = ProductStockLocation::withoutGlobalScopes()->where('product_id', $product->id)->where('stock_location_id', $location->id)->lockForUpdate()->first();
-            if ($row === null) return ['error' => ['NOT_FOUND', 'Barang tidak ada di gudang luar ini.', 404, []]];
-            $held = $this->locations->heldPiecesAtLocation((int) $product->id, (int) $location->id);
-            if ((int) $row->reserved_pieces > 0 || $held > 0 || (int) ($row->transfer_reserved_pieces ?? 0) > 0) {
-                return ['error' => ['STOCK_LOCATION_QTY_BELOW_BOOKED', 'Barang masih ter-reservasi/ter-hold/mutasi di gudang ini sehingga tidak bisa dihapus.', 422, ['reserved_pieces' => (int) $row->reserved_pieces, 'held_pieces' => $held, 'transfer_reserved_pieces' => (int) ($row->transfer_reserved_pieces ?? 0)]]];
-            }
-            $removed = (int) $row->quantity_pieces; $agg = (int) $product->sellable_stock;
-            $storeLoc = $this->locations->ensureStoreLocation((int) $actor->store_id);
-            $storeBefore = $this->storePhysicalPieces($product, $storeLoc);
-            $product->sellable_stock = $agg - $removed;
-            StockMovement::query()->create(['product_id'=>$product->id,'stock_location_id'=>$location->id,'from_stock_location_id'=>$location->id,'to_stock_location_id'=>null,'item_code_snapshot'=>$product->item_code,'product_name_snapshot'=>$product->name,'stock_bucket'=>StockMovement::BUCKET_SELLABLE,'movement_type'=>'external_warehouse_correction','quantity_delta'=>-$removed,'balance_before'=>$agg,'balance_after'=>$agg-$removed,'location_balance_before'=>$removed,'location_balance_after'=>0,'reserved_before'=>(int)$row->reserved_pieces,'reserved_after'=>(int)$row->reserved_pieces,'reference_type'=>'stock_location','reference_id'=>$location->id,'actor_id'=>$actor->id,'notes'=>"{$actor->name} mengoreksi stok {$product->name} ({$product->item_code}) di {$location->label()} dari {$removed} menjadi 0 pcs dan menghapus barisnya; stok Store tidak berubah."]);
-            $row->delete(); $product->has_stock_history = true; $product->inventory_revision = ((int) ($product->inventory_revision ?? 1)) + 1; $product->version = ((int) $product->version) + 1; $product->save();
-            InventoryBroadcaster::dispatchAfterCommit($product->id, (int) $product->inventory_revision, 'external_warehouse_correction');
-            AuditLog::query()->create(['store_id'=>$actor->store_id,'actor_id'=>$actor->id,'target_type'=>'product','entity_id'=>$product->id,'action'=>'external_warehouse_stock.removed','changes'=>['stock_location_id'=>(int)$location->id,'removed_quantity_pieces'=>$removed,'store_quantity_before'=>$storeBefore,'store_quantity_after'=>$storeBefore],'ip_address'=>$request->ip(),'user_agent'=>$request->userAgent()]);
-            return ['product'=>$product,'removed'=>$removed,'store_before'=>$storeBefore];
-        });
-        if (!empty($result['error'])) { [$c,$m,$s,$d]=$result['error']; return ApiResponse::error($c,$m,$s,$d); }
-        $this->notifyAdmins($actor,$location,$result['product'],'qty-nya dikoreksi menjadi 0 dan barisnya dihapus dari gudang luar; stok Store tidak berubah');
-        return ApiResponse::success(['deleted'=>true,'product_id'=>(int)$result['product']->id,'removed_quantity_pieces'=>$result['removed'],'returned_to_store_quantity_pieces'=>0,'store_quantity_before'=>$result['store_before'],'store_quantity_after'=>$result['store_before'],'transfer_id'=>null,'stock_location'=>$location->toApiArray()]);
+        return ApiResponse::error(
+            'ADMIN_GUDANG_DELETE_ROW_FORBIDDEN',
+            'Admin gudang tidak bisa menghapus baris stok. Qty hanya bisa dikoreksi naik/turun dan tidak boleh menjadi 0.',
+            410,
+        );
     }
     private function validateQtyPayload(Request $request, bool $requireProduct): array
     {
@@ -188,6 +175,7 @@ class AdminGudangProductController extends Controller
             $this->locations->ensureProductRows($product);
             $row = ProductStockLocation::withoutGlobalScopes()->where('product_id',$product->id)->where('stock_location_id',$location->id)->lockForUpdate()->first();
             if ($mustExist && $row === null) return ['error'=>['PRODUCT_NOT_IN_STOCK_LOCATION',"Barang {$product->item_code} belum ada di {$location->label()}. Item baru masuk lewat kiriman supplier Admin Utama.",422,[]]];
+            if ($quantityPieces === 0) return ['error'=>['ADMIN_GUDANG_QTY_ZERO_FORBIDDEN','Admin gudang tidak bisa mengosongkan baris stok menjadi 0. Baris ber-qty minimal disisakan 1 pcs; baris qty 0 hanya boleh dinaikkan.',422,['quantity_before'=>(int)$row->quantity_pieces,'quantity_pieces'=>0]]];
             $held = $this->locations->heldPiecesAtLocation((int)$product->id,(int)$location->id);
             $booked = (int) $row->reserved_pieces + (int) ($row->transfer_reserved_pieces ?? 0) + $held;
             if ($quantityPieces < $booked) return ['error'=>['STOCK_LOCATION_QTY_BELOW_BOOKED','Qty tidak boleh di bawah stok ter-reservasi/ter-hold/mutasi di gudang ini.',422,['reserved_pieces'=>(int)$row->reserved_pieces,'held_pieces'=>$held,'transfer_reserved_pieces'=>(int)($row->transfer_reserved_pieces??0)]]];

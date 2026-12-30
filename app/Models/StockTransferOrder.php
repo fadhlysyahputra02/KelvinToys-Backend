@@ -27,7 +27,11 @@ class StockTransferOrder extends Model {
   $from=$this->fromStockLocation?->label()??'Supplier'; $to=$this->toStockLocation?->label()??'Gudang';
   $items=$this->relationLoaded('items')?$this->items->map(fn($i)=>"{$i->product_name_snapshot} ({$i->item_code_snapshot}) direncanakan {$i->planned_pieces} pcs".($i->handed_over_pieces!==null?", diserahkan {$i->handed_over_pieces} pcs":'').($i->received_pieces!==null?", diterima {$i->received_pieces} pcs":''))->implode('; '):'';
   $kind=$this->type===self::TYPE_SUPPLIER_INBOUND?'Penerimaan supplier':'Mutasi gudang luar ke Store';
-  return "{$kind} #{$this->id} dari {$from} ke {$to}: {$items}. Status: {$this->statusLabel()}.";
+  $actors='Dibuat oleh '.($this->creator?->name??'pengguna #'.$this->created_by);
+  if($this->handed_over_by!==null)$actors.=', diserahkan oleh '.($this->handedOverBy?->name??'pengguna #'.$this->handed_over_by);
+  if($this->received_by!==null)$actors.=', diterima oleh '.($this->receivedBy?->name??'pengguna #'.$this->received_by);
+  if($this->cancelled_by!==null)$actors.=', dibatalkan oleh '.($this->cancelledBy?->name??'pengguna #'.$this->cancelled_by);
+  return "{$kind} #{$this->id} dari {$from} ke {$to}: {$items}. {$actors}. Status: {$this->statusLabel()}.";
  }
  public function toApiArray():array{
   return ['id'=>(int)$this->id,'type'=>$this->type,'status'=>$this->status,'status_label'=>$this->statusLabel(),

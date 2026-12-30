@@ -263,7 +263,8 @@ Route::prefix('v1')->group(function (): void {
     // Koreksi qty gudang luar oleh admin_gudang terikat: naik/turun
     // langsung hanya mengubah stok gudang itu (bukan tarik/kembali
     // Store), wajib notifikasi admin utama + log. Tidak boleh di
-    // bawah reservasi pesanan/hold/mutasi.
+    // bawah reservasi pesanan/hold/mutasi, tidak boleh menghapus
+    // baris (DELETE 410) maupun mengoreksi qty menjadi 0 (422).
     Route::prefix('admin-gudang/products')
         ->middleware(['auth:sanctum', 'auth.session_valid', 'role:'.User::ROLE_ADMIN_GUDANG, 'throttle:warehouse-actions'])
         ->group(function (): void {
@@ -289,8 +290,9 @@ Route::prefix('v1')->group(function (): void {
         410,
     ))->where('any', '.*');
 
-    // Alur lama pengajuan admin_gudang + persetujuan ditutup.
-    Route::middleware(['auth:sanctum', 'auth.session_valid'])->any('/warehouse-transfer-requests/{any?}', fn () => ApiResponse::error('TRANSFER_FLOW_CHANGED', 'Pengajuan pindah stok admin gudang sudah dihapus. Mutasi diajukan admin utama lewat /api/v1/stock-transfer-orders/mutations.', 410))->where('any', '.*');
+    // Alur lama pengajuan admin_gudang + persetujuan ditutup. Mutasi
+    // admin gudang kini lewat stock-transfer-orders/mutations di bawah.
+    Route::middleware(['auth:sanctum', 'auth.session_valid'])->any('/warehouse-transfer-requests/{any?}', fn () => ApiResponse::error('TRANSFER_FLOW_CHANGED', 'Pengajuan pindah stok admin gudang sudah dihapus. Mutasi dibuat admin utama/admin gudang asal lewat /api/v1/stock-transfer-orders/mutations.', 410))->where('any', '.*');
     Route::middleware(['auth:sanctum', 'auth.session_valid'])->any('/admin/warehouse-transfer-requests/{any?}', fn () => ApiResponse::error('TRANSFER_FLOW_CHANGED', 'Persetujuan perpindahan sudah dihapus. Gunakan riwayat transfer antar gudang.', 410))->where('any', '.*');
 
     // Transfer antar gudang bertahap + riwayat khusus.
@@ -299,12 +301,19 @@ Route::prefix('v1')->group(function (): void {
         ->group(function (): void {
             Route::get('/', [StockTransferOrderController::class, 'index']);
             Route::get('/{id}', [StockTransferOrderController::class, 'show'])->whereNumber('id');
+            // Kiriman supplier hanya admin utama.
             Route::middleware(['role:'.User::ROLE_ADMINISTRATOR, 'throttle:admin-sensitive'])->group(function (): void {
                 Route::post('/supplier-inbounds', [StockTransferOrderController::class, 'storeSupplierInbound']);
+            });
+            // Mutasi gudang luar -> Store multi-item: admin utama, atau
+            // admin gudang hanya dari gudang tugasnya (ditegakkan di
+            // service). POST / alias bertipe untuk payload yang sama.
+            // Batal: admin utama kapan pun sebelum selesai; pembuat
+            // admin gudang hanya sebelum checklist penyerahan.
+            Route::middleware(['throttle:warehouse-actions'])->group(function (): void {
+                Route::post('/', [StockTransferOrderController::class, 'store']);
                 Route::post('/mutations', [StockTransferOrderController::class, 'storeMutation']);
                 Route::post('/{id}/cancel', [StockTransferOrderController::class, 'cancel'])->whereNumber('id');
-            });
-            Route::middleware(['throttle:warehouse-actions'])->group(function (): void {
                 Route::post('/{id}/handover', [StockTransferOrderController::class, 'handover'])->whereNumber('id');
                 Route::post('/{id}/receive', [StockTransferOrderController::class, 'receive'])->whereNumber('id');
             });

@@ -638,12 +638,19 @@ class ExternalWarehouseTest extends TestCase
             ->patchJson("/api/v1/admin-gudang/products/{$product->id}", ['quantity_pieces' => 2])
             ->assertStatus(422)
             ->assertJsonPath('error.code', 'STOCK_LOCATION_QTY_BELOW_BOOKED');
+        // Hapus baris oleh admin gudang ditutup 410, termasuk saat
+        // masih ter-reservasi; koreksi ke 0 juga ditolak 422.
         $this->as($token)
             ->deleteJson("/api/v1/admin-gudang/products/{$product->id}")
-            ->assertStatus(422);
+            ->assertStatus(410)
+            ->assertJsonPath('error.code', 'ADMIN_GUDANG_DELETE_ROW_FORBIDDEN');
+        $this->as($token)
+            ->patchJson("/api/v1/admin-gudang/products/{$product->id}", ['quantity_pieces' => 0])
+            ->assertStatus(422)
+            ->assertJsonPath('error.code', 'ADMIN_GUDANG_QTY_ZERO_FORBIDDEN');
 
-        // Batalkan pesanan. Hapus baris ber-qty = koreksi ke 0,
-        // Store tidak berubah dan admin utama ternotifikasi.
+        // Batalkan pesanan. Baris tetap tidak bisa dihapus/dikosongkan
+        // admin gudang; qty dan Store tidak berubah.
         $this->as($this->adminToken)
             ->postJson("/api/v1/admin/orders/{$orderId}/cancel", [
                 'idempotency_key' => $this->key('cancel-ag'),
@@ -653,12 +660,15 @@ class ExternalWarehouseTest extends TestCase
             ->assertOk();
         $this->as($token)
             ->deleteJson("/api/v1/admin-gudang/products/{$product->id}")
-            ->assertOk()
-            ->assertJsonPath('data.removed_quantity_pieces', 9)
-            ->assertJsonPath('data.returned_to_store_quantity_pieces', 0);
-        $this->assertSame(12, (int) $product->fresh()->sellable_stock);
+            ->assertStatus(410)
+            ->assertJsonPath('error.code', 'ADMIN_GUDANG_DELETE_ROW_FORBIDDEN');
+        $this->as($token)
+            ->patchJson("/api/v1/admin-gudang/products/{$product->id}", ['quantity_pieces' => 0])
+            ->assertStatus(422)
+            ->assertJsonPath('error.code', 'ADMIN_GUDANG_QTY_ZERO_FORBIDDEN');
+        $this->assertSame(21, (int) $product->fresh()->sellable_stock);
         $this->assertSame(12, (int) $this->locationRow($product, $storeLocation)->quantity_pieces);
-        $this->assertNull($this->locationRow($product, $external));
+        $this->assertSame(9, (int) $this->locationRow($product, $external)->quantity_pieces);
 
         // Admin gudang gudang lain tidak melihat checklist gudang ini.
         $this->assertNotNull($otherExternal);
