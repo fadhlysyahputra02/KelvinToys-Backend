@@ -197,7 +197,8 @@ class StockLocationService
                 'quantity_pieces' => $quantity,
                 'reserved_pieces' => max(0, $reserved),
                 'held_pieces' => $held,
-                'available_pieces' => max(0, $quantity - max(0, $reserved) - $held),
+                'transfer_reserved_pieces' => $row !== null ? (int) ($row->transfer_reserved_pieces ?? 0) : 0,
+                'available_pieces' => max(0, $quantity - max(0, $reserved) - $held - ($row !== null ? (int) ($row->transfer_reserved_pieces ?? 0) : 0)),
             ];
         }
 
@@ -1063,7 +1064,8 @@ class StockLocationService
                 'physical_pieces' => $quantity,
                 'reserved_pieces' => $reserved,
                 'held_pieces' => $held,
-                'available_pieces' => max(0, $quantity - $reserved - $held),
+                'transfer_reserved_pieces' => $row !== null ? (int) ($row->transfer_reserved_pieces ?? 0) : 0,
+                'available_pieces' => max(0, $quantity - $reserved - $held - ($row !== null ? (int) ($row->transfer_reserved_pieces ?? 0) : 0)),
             ];
         }
 

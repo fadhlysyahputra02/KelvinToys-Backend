@@ -22,6 +22,7 @@ class ProductStockLocation extends Model
         'stock_location_id',
         'quantity_pieces',
         'reserved_pieces',
+        'transfer_reserved_pieces',
     ];
 
     protected function casts(): array
@@ -32,6 +33,7 @@ class ProductStockLocation extends Model
             'stock_location_id' => 'integer',
             'quantity_pieces' => 'integer',
             'reserved_pieces' => 'integer',
+            'transfer_reserved_pieces' => 'integer',
         ];
     }
 

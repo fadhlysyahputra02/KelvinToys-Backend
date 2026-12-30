@@ -131,7 +131,11 @@ class Product extends Model
     {
         $tempHold = $overrideTempHold ?? $this->activeTemporaryHeldStock();
 
-        return (int) $this->sellable_stock - (int) $this->reserved_stock - $tempHold;
+        $transferReserved = $this->relationLoaded('stockLocationRows')
+            ? (int) $this->stockLocationRows->sum(fn ($row): int => (int) ($row->transfer_reserved_pieces ?? 0))
+            : (int) ProductStockLocation::withoutGlobalScopes()->where('product_id', $this->id)->sum('transfer_reserved_pieces');
+
+        return (int) $this->sellable_stock - (int) $this->reserved_stock - $tempHold - $transferReserved;
     }
 
     /**
