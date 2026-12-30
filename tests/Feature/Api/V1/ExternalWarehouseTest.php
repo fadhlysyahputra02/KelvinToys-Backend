@@ -609,17 +609,28 @@ class ExternalWarehouseTest extends TestCase
         $this->assertSame(12, (int) $this->locationRow($product, $storeLocation)->quantity_pieces);
         $this->assertSame(7, (int) $this->locationRow($product, $external)->quantity_pieces);
 
-        // Edit qty item existing naik sebagai koreksi + tolak harga.
+        // Edit qty item existing: harga ditolak; koreksi wajib
+        // persetujuan admin utama, stok belum berubah saat menunggu.
         $this->as($token)
             ->patchJson("/api/v1/admin-gudang/products/{$product->id}", [
                 'quantity_pieces' => 9,
                 'selling_price_piece' => '1.00',
             ])
             ->assertStatus(422);
-        $this->as($token)
-            ->patchJson("/api/v1/admin-gudang/products/{$product->id}", ['quantity_pieces' => 9])
+        $pending = $this->as($token)
+            ->patchJson("/api/v1/admin-gudang/products/{$product->id}", [
+                'quantity_pieces' => 9,
+                'reason' => 'Hasil opname gudang',
+            ])
+            ->assertStatus(202)
+            ->assertJsonPath('data.approval_required', true)
+            ->assertJsonPath('data.product.quantity_pieces', 7)
+            ->assertJsonPath('data.quantity_requested', 9);
+        $this->assertSame(19, (int) $product->fresh()->sellable_stock);
+        $this->as($this->adminToken)
+            ->postJson('/api/v1/admin/qty-approvals/'.$pending->json('data.qty_approval.id').'/approve')
             ->assertOk()
-            ->assertJsonPath('data.product.quantity_pieces', 9);
+            ->assertJsonPath('data.qty_approval.status', 'approved');
         $this->assertSame(21, (int) $product->fresh()->sellable_stock);
         $this->assertSame(12, (int) $this->locationRow($product, $storeLocation)->quantity_pieces);
 

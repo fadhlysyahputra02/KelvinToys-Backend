@@ -387,8 +387,14 @@ class ChecklistStockTransferLogTest extends TestCase
             'product_id' => $product->id, 'to_stock_location_id' => $external->id,
             'quantity_pieces' => 3, 'reason' => 'Lama',
         ])->assertStatus(410)->assertJsonPath('error.code', 'TRANSFER_FLOW_CHANGED');
-        $this->as($agToken)->patchJson("/api/v1/admin-gudang/products/{$product->id}", ['quantity_pieces' => 8])
-            ->assertOk()->assertJsonPath('data.store_quantity_before', 15)->assertJsonPath('data.store_quantity_after', 15);
+        $pending = $this->as($agToken)->patchJson("/api/v1/admin-gudang/products/{$product->id}", [
+            'quantity_pieces' => 8, 'reason' => 'Opname gudang luar',
+        ])->assertStatus(202)->assertJsonPath('data.approval_required', true)
+            ->assertJsonPath('data.quantity_before', 5)->assertJsonPath('data.quantity_requested', 8);
+        $this->assertSame(20, (int) $product->fresh()->sellable_stock); // belum berubah
+        $this->as($this->adminToken)
+            ->postJson('/api/v1/admin/qty-approvals/'.$pending->json('data.qty_approval.id').'/approve')
+            ->assertOk();
         $this->assertSame(23, (int) $product->fresh()->sellable_stock);
         $own = $this->as($agToken)->getJson('/api/v1/admin-gudang/stock-movements?stock_location_id='.$other->id)->assertOk();
         foreach ($own->json('data.items') as $item) {

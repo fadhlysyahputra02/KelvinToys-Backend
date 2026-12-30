@@ -34,6 +34,7 @@ use App\Http\Controllers\Api\V1\ReturnController;
 use App\Http\Controllers\Api\V1\SaleController;
 use App\Http\Controllers\Api\V1\StockMovementController;
 use App\Http\Controllers\Api\V1\Warehouse\WarehouseChecklistController;
+use App\Http\Controllers\Api\V1\QtyApprovalController;
 use App\Http\Controllers\Api\V1\StockTransferOrderController;
 use App\Models\User;
 use App\Support\ApiResponse;
@@ -261,11 +262,11 @@ Route::prefix('v1')->group(function (): void {
             Route::delete('/{id}', [EmployeeController::class, 'destroy'])->whereNumber('id');
         });
 
-    // Koreksi qty gudang luar oleh admin_gudang terikat: naik/turun
-    // langsung hanya mengubah stok gudang itu (bukan tarik/kembali
-    // Store), wajib notifikasi admin utama + log. Tidak boleh di
-    // bawah reservasi pesanan/hold/mutasi, tidak boleh menghapus
-    // baris (DELETE 410) maupun mengoreksi qty menjadi 0 (422).
+    // Koreksi qty gudang luar oleh admin_gudang terikat: berapapun
+    // perubahannya wajib persetujuan admin utama (alasan wajib),
+    // stok belum berubah selama menunggu. Tidak boleh di bawah
+    // reservasi pesanan/hold/mutasi, tidak boleh menghapus baris
+    // (DELETE 410) maupun mengoreksi qty menjadi 0 (422).
     Route::prefix('admin-gudang/products')
         ->middleware(['auth:sanctum', 'auth.session_valid', 'role:'.User::ROLE_ADMIN_GUDANG, 'throttle:warehouse-actions'])
         ->group(function (): void {
@@ -318,6 +319,22 @@ Route::prefix('v1')->group(function (): void {
                 Route::post('/{id}/handover', [StockTransferOrderController::class, 'handover'])->whereNumber('id');
                 Route::post('/{id}/receive', [StockTransferOrderController::class, 'receive'])->whereNumber('id');
             });
+        });
+
+    // Persetujuan perubahan qty admin gudang: admin utama melihat
+    // dan memutuskan semua pengajuan tokonya; admin gudang melihat
+    // status pengajuannya sendiri.
+    Route::prefix('qty-approvals')
+        ->middleware(['auth:sanctum', 'auth.session_valid', 'role:'.User::ROLE_ADMINISTRATOR.','.User::ROLE_ADMIN_GUDANG])
+        ->group(function (): void {
+            Route::get('/', [QtyApprovalController::class, 'index']);
+            Route::get('/{id}', [QtyApprovalController::class, 'show'])->whereNumber('id');
+        });
+    Route::prefix('admin/qty-approvals')
+        ->middleware(['auth:sanctum', 'auth.session_valid', 'role:'.User::ROLE_ADMINISTRATOR, 'throttle:admin-sensitive'])
+        ->group(function (): void {
+            Route::post('/{id}/approve', [QtyApprovalController::class, 'approve'])->whereNumber('id');
+            Route::post('/{id}/reject', [QtyApprovalController::class, 'reject'])->whereNumber('id');
         });
 
     // Riwayat pergerakan stok admin_gudang: hanya gudang luarnya.
