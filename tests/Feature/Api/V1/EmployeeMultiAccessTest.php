@@ -277,11 +277,19 @@ class EmployeeMultiAccessTest extends TestCase
         $this->assertArrayNotHasKey('selling_price_piece', $item);
         $this->assertArrayNotHasKey('latest_cost_piece', $item);
 
-        $this->as($token)
-            ->patchJson("/api/v1/admin-gudang/products/{$product->id}", ['quantity_pieces' => 8])
-            ->assertOk()
-            ->assertJsonPath('data.product.quantity_pieces', 8)
+        $pending = $this->as($token)
+            ->patchJson("/api/v1/admin-gudang/products/{$product->id}", [
+                'quantity_pieces' => 8, 'reason' => 'Opname multi-akses',
+            ])
+            ->assertStatus(202)
+            ->assertJsonPath('data.approval_required', true)
+            ->assertJsonPath('data.product.quantity_pieces', 7)
+            ->assertJsonPath('data.quantity_requested', 8)
             ->assertJsonMissingPath('data.product.selling_price_piece');
+        $this->as($this->adminToken)
+            ->postJson('/api/v1/admin/qty-approvals/'.$pending->json('data.qty_approval.id').'/approve')
+            ->assertOk()
+            ->assertJsonPath('data.qty_approval.status', 'approved');
 
         // Endpoint gudang lama ditolak 410.
         $this->as($token)->getJson('/api/v1/warehouse/products')->assertStatus(410);
