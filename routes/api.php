@@ -303,8 +303,10 @@ Route::prefix('v1')->group(function (): void {
         ->group(function (): void {
             Route::get('/', [StockTransferOrderController::class, 'index']);
             Route::get('/{id}', [StockTransferOrderController::class, 'show'])->whereNumber('id');
-            // Kiriman supplier hanya admin utama.
+            // Kirim Store -> gudang luar hanya admin utama. Path lama
+            // supplier-inbounds dipertahankan sebagai alias kompatibel.
             Route::middleware(['role:'.User::ROLE_ADMINISTRATOR, 'throttle:admin-sensitive'])->group(function (): void {
+                Route::post('/store-to-warehouse', [StockTransferOrderController::class, 'storeSupplierInbound']);
                 Route::post('/supplier-inbounds', [StockTransferOrderController::class, 'storeSupplierInbound']);
             });
             // Mutasi gudang luar -> Store multi-item: admin utama, atau

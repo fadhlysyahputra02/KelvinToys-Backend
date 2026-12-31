@@ -12,7 +12,22 @@ use App\Support\InventoryBroadcaster;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 
-/** Alur transfer gudang luar 2026-12-30: supplier->gudang (admin utama mendaftarkan, stok tercatat saat admin gudang checklist terima) dan gudang->Store (admin utama atau admin gudang gudang asal membuat mutasi multi-item, admin gudang checklist serah tanpa stok bergerak, stok bergerak tepat sekali saat admin utama checklist terima di Store). Qty mutasi ter-reservasi sejak dibuat agar tidak oversell. */
+/**
+ * Alur transfer gudang luar (aturan satu pintu): semua barang masuk
+ * Store dulu. "Kirim ke Gudang Luar" (type lama supplier_inbound,
+ * nilai DB dipertahankan agar data pending lama tetap terbaca)
+ * adalah pindahan Store -> gudang luar: admin utama membuat kiriman
+ * multi-item, qty rencana ter-reservasi di Store sejak dibuat
+ * (transfer_reserved_pieces, pola sama dengan mutasi gudang->Store)
+ * agar Store tidak oversell, dan stok baru bergerak tepat sekali
+ * saat admin gudang checklist penerimaan: Store berkurang dan
+ * gudang luar bertambah sejumlah qty diterima yang disetujui.
+ * Selisih qty berapapun menunggu Persetujuan Qty admin utama;
+ * ditolak = stok tidak bergerak dan reservasi tetap menahan qty
+ * rencana sampai checklist ulang/batal. Mutasi gudang->Store:
+ * checklist serah admin gudang tanpa stok bergerak, stok bergerak
+ * tepat sekali saat admin utama checklist terima di Store.
+ */
 class StockTransferOrderService {
  public function __construct(private readonly StockLocationService $locations, private readonly AppNotificationService $notifications) {}
 
@@ -20,7 +35,7 @@ class StockTransferOrderService {
   $items=collect($items)->map(fn($i)=>['product_id'=>(int)$i['product_id'],'quantity_pieces'=>(int)$i['quantity_pieces']])->sortBy('product_id')->values()->all();
   $hash=hash('sha256',json_encode([$type,$warehouseId,$items,$note]));
   return DB::transaction(function()use($actor,$type,$warehouseId,$items,$note,$idem,$hash,$ip,$ua){
-   if($type===StockTransferOrder::TYPE_SUPPLIER_INBOUND&&!$actor->isAdministrator())return $this->error('FORBIDDEN','Hanya admin utama yang bisa mendaftarkan kiriman supplier.',403);
+   if($type===StockTransferOrder::TYPE_SUPPLIER_INBOUND&&!$actor->isAdministrator())return $this->error('FORBIDDEN','Hanya admin utama yang bisa mengirim barang dari Store ke gudang luar.',403);
    if($type===StockTransferOrder::TYPE_WAREHOUSE_TO_STORE&&!$actor->isAdministrator()){
     if(!$actor->isAdminGudang())return $this->error('FORBIDDEN','Hanya admin utama atau admin gudang gudang asal yang bisa membuat mutasi ke Store.',403);
     if($actor->stock_location_id===null)return $this->error('ADMIN_GUDANG_LOCATION_REQUIRED','Akun admin gudang belum terikat gudang luar aktif. Hubungi admin utama toko.',403);
@@ -37,19 +52,21 @@ class StockTransferOrderService {
     if(!$p)return $this->error('NOT_FOUND','Barang tidak ditemukan.',404,['product_id'=>$item['product_id']]);
     if(!$p->is_active)return $this->error('PRODUCT_INACTIVE','Barang nonaktif tidak bisa ditransfer.',422,['product_id'=>(int)$p->id]);
     $this->locations->ensureProductRows($p); $products[]=$p;
-    if($type===StockTransferOrder::TYPE_WAREHOUSE_TO_STORE){
-     $entry=collect($this->locations->availabilityByLocation($p))->firstWhere('location.id',(int)$warehouse->id);
-     if($item['quantity_pieces']>(int)($entry['available_pieces']??0))return $this->error('INSUFFICIENT_AVAILABLE_STOCK','Qty mutasi melebihi stok tersedia gudang luar (fisik dikurangi reservasi pesanan, hold, dan mutasi lain).',422,['product_id'=>(int)$p->id,'available_pieces'=>(int)($entry['available_pieces']??0),'requested_pieces'=>$item['quantity_pieces']]);
-    }
+    // Kedua arah dibatasi stok tersedia lokasi asal: kirim ke
+    // gudang luar dari Store, mutasi ke Store dari gudang luar.
+    $sourceLoc=$type===StockTransferOrder::TYPE_SUPPLIER_INBOUND?$storeLoc:$warehouse;
+    $entry=collect($this->locations->availabilityByLocation($p))->firstWhere('location.id',(int)$sourceLoc->id);
+    if($item['quantity_pieces']>(int)($entry['available_pieces']??0))return $this->error('INSUFFICIENT_AVAILABLE_STOCK',$type===StockTransferOrder::TYPE_SUPPLIER_INBOUND?'Qty kirim melebihi stok Store tersedia (fisik dikurangi reservasi pesanan, hold, dan kiriman lain). Barang masuk Store dulu sebelum dikirim ke gudang luar.':'Qty mutasi melebihi stok tersedia gudang luar (fisik dikurangi reservasi pesanan, hold, dan mutasi lain).',422,['product_id'=>(int)$p->id,'available_pieces'=>(int)($entry['available_pieces']??0),'requested_pieces'=>$item['quantity_pieces'],'source_stock_location_id'=>(int)$sourceLoc->id]);
    }
    $order=StockTransferOrder::withoutGlobalScopes()->create(['store_id'=>(int)$actor->store_id,'type'=>$type,
     'status'=>$type===StockTransferOrder::TYPE_SUPPLIER_INBOUND?StockTransferOrder::STATUS_AWAITING_RECEIPT:StockTransferOrder::STATUS_AWAITING_HANDOVER,
-    'from_stock_location_id'=>$type===StockTransferOrder::TYPE_WAREHOUSE_TO_STORE?(int)$warehouse->id:null,
+    'from_stock_location_id'=>$type===StockTransferOrder::TYPE_WAREHOUSE_TO_STORE?(int)$warehouse->id:(int)$storeLoc->id,
     'to_stock_location_id'=>$type===StockTransferOrder::TYPE_SUPPLIER_INBOUND?(int)$warehouse->id:(int)$storeLoc->id,
     'created_by'=>(int)$actor->id,'note'=>$note,'idempotency_key'=>$idem?:null,'payload_hash'=>$hash]);
    foreach($items as $idx=>$item){$p=$products[$idx];
     $order->items()->create(['product_id'=>(int)$p->id,'item_code_snapshot'=>$p->item_code,'product_name_snapshot'=>$p->name,'planned_pieces'=>$item['quantity_pieces']]);
-    if($type===StockTransferOrder::TYPE_WAREHOUSE_TO_STORE){$row=$this->row($p,$warehouse);$row->transfer_reserved_pieces=(int)$row->transfer_reserved_pieces+$item['quantity_pieces'];$row->save();}
+    $reserveLoc=$type===StockTransferOrder::TYPE_SUPPLIER_INBOUND?$storeLoc:$warehouse;
+    $row=$this->row($p,$reserveLoc);$row->transfer_reserved_pieces=(int)$row->transfer_reserved_pieces+$item['quantity_pieces'];$row->save();
    }
    $this->audit($actor,$order,'stock_transfer_order.created',['type'=>$type,'items'=>$items],$ip,$ua);
    $summary=$this->summary($order->fresh('items'));
@@ -58,9 +75,9 @@ class StockTransferOrderService {
     $this->notifications->notifyAdmins((int)$actor->store_id,(int)$actor->id,'stock_transfer_order.mutation_requested','Mutasi ke Store dibuat admin gudang',"{$actor->name} membuat mutasi #{$order->id} dari {$warehouse->label()} ke Store: {$summary}. Qty ter-reservasi; stok gudang baru berkurang setelah checklist penyerahan admin gudang Anda terima di Store.",'stock_transfer_order',(int)$order->id,'/riwayat-transfer/'.$order->id,'stock_transfer_order:'.$order->id.':created');
    }else{
     $this->notifications->notifyChecklistLocationUsers(storeId:(int)$actor->store_id,exceptUserId:(int)$actor->id,
-     type:$type===StockTransferOrder::TYPE_SUPPLIER_INBOUND?'stock_transfer_order.supplier_inbound_created':'stock_transfer_order.mutation_requested',
-     title:$type===StockTransferOrder::TYPE_SUPPLIER_INBOUND?'Barang supplier menuju gudang luar':'Permintaan mutasi ke Store',
-     body:($type===StockTransferOrder::TYPE_SUPPLIER_INBOUND?"{$actor->name} mendaftarkan kiriman supplier ke {$warehouse->label()}: {$summary}. Stok baru tercatat setelah Anda menerima dan menchecklist qty yang sampai.":"{$actor->name} meminta mutasi dari {$warehouse->label()} ke Store: {$summary}. Checklist penyerahan belum mengurangi stok gudang."),
+     type:$type===StockTransferOrder::TYPE_SUPPLIER_INBOUND?'stock_transfer_order.store_to_warehouse_created':'stock_transfer_order.mutation_requested',
+     title:$type===StockTransferOrder::TYPE_SUPPLIER_INBOUND?'Barang Store menuju gudang luar':'Permintaan mutasi ke Store',
+     body:($type===StockTransferOrder::TYPE_SUPPLIER_INBOUND?"{$actor->name} mengirim barang dari Store ke {$warehouse->label()}: {$summary}. Qty ter-reservasi di Store; stok Store baru berkurang dan gudang bertambah setelah Anda menerima dan menchecklist qty yang sampai.":"{$actor->name} meminta mutasi dari {$warehouse->label()} ke Store: {$summary}. Checklist penyerahan belum mengurangi stok gudang."),
      targetType:'stock_transfer_order',targetId:(int)$order->id,targetPath:'/riwayat-transfer/'.$order->id,
      dedupeKey:'stock_transfer_order:'.$order->id.':created',locationIds:[(int)$warehouse->id]);
    }
@@ -94,18 +111,18 @@ class StockTransferOrderService {
    $order=$this->lockVisible($actor,$id); if(!$order)return $this->error('NOT_FOUND','Transfer tidak ditemukan.',404);
    if($order->status!==StockTransferOrder::STATUS_AWAITING_RECEIPT)return $this->error('INVALID_TRANSFER_STATUS','Transfer ini tidak sedang menunggu penerimaan.',422,['status'=>$order->status]);
    $supplier=$order->type===StockTransferOrder::TYPE_SUPPLIER_INBOUND;
-   if($supplier&&(!$actor->isAdminGudang()||(int)$actor->stock_location_id!==(int)$order->to_stock_location_id))return $this->error('FORBIDDEN','Hanya admin gudang gudang tujuan yang bisa menerima kiriman supplier.',403);
+   if($supplier&&(!$actor->isAdminGudang()||(int)$actor->stock_location_id!==(int)$order->to_stock_location_id))return $this->error('FORBIDDEN','Hanya admin gudang gudang tujuan yang bisa menerima kiriman dari Store.',403);
    if(!$supplier&&!$actor->isAdministrator())return $this->error('FORBIDDEN','Hanya admin utama yang bisa submit penerimaan mutasi di Store.',403);
    $map=collect($items)->keyBy(fn($i)=>(int)$i['item_id']);
    if($map->count()!==$order->items->count()||$order->items->contains(fn($i)=>!$map->has((int)$i->id)))return $this->error('CHECKLIST_ITEMS_MISMATCH','Checklist harus memuat semua item transfer tepat sekali.',422);
-   // Selisih qty penerimaan supplier dari rencana wajib
-   // persetujuan admin utama: stok belum bertambah. Penerimaan
+   // Selisih qty penerimaan gudang luar dari rencana wajib
+   // persetujuan admin utama: stok belum bergerak. Penerimaan
    // mutasi oleh admin utama sendiri tidak perlu persetujuan.
    if($supplier){
     $hasDifference=$order->items->contains(fn($i)=>(int)$map[(int)$i->id]['quantity_pieces']!==(int)$i->planned_pieces);
     if($hasDifference){
      $approvalReason=$this->approvalReason($order,$map,$reason);
-     if($approvalReason===null)return $this->error('QTY_APPROVAL_REASON_REQUIRED','Qty diterima berbeda dari rencana kiriman. Alasan selisih wajib diisi singkat, lalu pengajuan menunggu persetujuan Admin Utama dan stok belum bertambah.',422);
+     if($approvalReason===null)return $this->error('QTY_APPROVAL_REASON_REQUIRED','Qty diterima berbeda dari rencana kiriman. Alasan selisih wajib diisi singkat, lalu pengajuan menunggu persetujuan Admin Utama dan stok belum bergerak.',422);
      return $this->requestQtyApproval($actor,$order,QtyChangeApproval::TYPE_SUPPLIER_RECEIPT,$order->toStockLocation,$map,$approvalReason);
     }
    }
@@ -167,8 +184,8 @@ class StockTransferOrderService {
   $order->status=StockTransferOrder::STATUS_AWAITING_QTY_APPROVAL;$order->save();
   AuditLog::query()->create(['store_id'=>$actor->store_id,'actor_id'=>$actor->id,'target_type'=>'qty_change_approval','entity_id'=>$approval->id,'action'=>'qty_approval.requested','changes'=>['type'=>$type,'status'=>QtyChangeApproval::STATUS_PENDING,'stock_location_id'=>(int)$warehouse->id,'stock_transfer_order_id'=>(int)$order->id,'items'=>$lines,'reason'=>$reason,'requested_by'=>(int)$actor->id],'ip_address'=>null,'user_agent'=>null]);
   $approval->load(['stockLocation','requester','reviewer']);
-  $kind=$type===QtyChangeApproval::TYPE_SUPPLIER_RECEIPT?'penerimaan supplier':'penyerahan mutasi ke Store';
-  $effect=$type===QtyChangeApproval::TYPE_SUPPLIER_RECEIPT?'Stok gudang belum bertambah':'Stok belum bergerak dan penerimaan Store belum bisa dilanjutkan';
+  $kind=$type===QtyChangeApproval::TYPE_SUPPLIER_RECEIPT?'penerimaan gudang luar dari Store':'penyerahan mutasi ke Store';
+  $effect=$type===QtyChangeApproval::TYPE_SUPPLIER_RECEIPT?'Stok Store belum berkurang dan gudang belum bertambah':'Stok belum bergerak dan penerimaan Store belum bisa dilanjutkan';
   $this->notifications->notifyAdmins((int)$actor->store_id,(int)$actor->id,'qty_approval.requested','Persetujuan perubahan qty gudang',"{$actor->name} mengajukan selisih qty {$kind} transfer #{$order->id} di {$warehouse->label()}: {$approval->summary()}. {$effect} sampai Anda menyetujui di menu Persetujuan Qty.",'qty_approval',(int)$approval->id,'/admin/persetujuan-qty','qty_approval:'.$approval->id.':requested');
   return ['order'=>$this->load($order),'qty_approval'=>$approval,'approval_required'=>true];
  }
@@ -214,7 +231,18 @@ class StockTransferOrderService {
    if(!$supplier&&$qty>(int)$item->handed_over_pieces)return $this->error('RECEIVED_EXCEEDS_HANDED_OVER','Qty diterima tidak boleh melebihi qty diserahkan admin gudang.',422,['item_id'=>(int)$item->id,'handed_over_pieces'=>(int)$item->handed_over_pieces,'received_pieces'=>$qty]);
    $p=Product::query()->lockForUpdate()->find($item->product_id);if(!$p)return $this->error('NOT_FOUND','Barang transfer tidak ditemukan.',404);
    $this->locations->ensureProductRows($p);$products[(int)$item->id]=$p;
-   if(!$supplier){
+   if($supplier){
+    // Kirim Store -> gudang luar: qty diterima (termasuk selisih
+    // yang disetujui admin utama) tidak boleh melebihi stok Store
+    // tersedia ditambah reservasi kiriman ini sendiri. Kiriman lama
+    // sebelum aturan satu pintu belum punya reservasi/from Store;
+    // validasi yang sama tetap berlaku tanpa tambahan reservasi.
+    $storeLoc=$order->fromStockLocation??$this->locations->ensureStoreLocation((int)$order->store_id);
+    $ownReserved=$order->from_stock_location_id!==null?(int)$item->planned_pieces:0;
+    $entry=collect($this->locations->availabilityByLocation($p))->firstWhere('location.id',(int)$storeLoc->id);
+    $available=(int)($entry['available_pieces']??0)+$ownReserved;
+    if($qty>$available)return $this->error('INSUFFICIENT_AVAILABLE_STOCK','Qty diterima melebihi stok Store tersedia. Stok tidak bergerak; periksa stok Store atau ajukan qty yang mencukupi.',422,['product_id'=>(int)$p->id,'available_pieces'=>max(0,$available),'requested_pieces'=>$qty,'source_stock_location_id'=>(int)$storeLoc->id]);
+   }else{
     $fromRow=$this->row($p,$order->fromStockLocation);
     if($qty>(int)$fromRow->quantity_pieces)return $this->error('INSUFFICIENT_AVAILABLE_STOCK','Stok gudang asal sudah tidak mencukupi qty diterima.',422,['product_id'=>(int)$p->id,'available_pieces'=>(int)$fromRow->quantity_pieces,'requested_pieces'=>$qty]);
    }
@@ -222,9 +250,17 @@ class StockTransferOrderService {
   foreach($order->items as $item){
    $qty=(int)$map[(int)$item->id]['quantity_pieces'];$p=$products[(int)$item->id];
    if($supplier){
-    $loc=$order->toStockLocation;$row=$this->row($p,$loc);$before=(int)$row->quantity_pieces;$aggBefore=(int)$p->sellable_stock;
-    $row->quantity_pieces=$before+$qty;$row->save();$p->sellable_stock=$aggBefore+$qty;
-    if($qty>0)$this->movement($actor,$p,$loc,null,$loc,'supplier_warehouse_receipt',$qty,$aggBefore,$aggBefore+$qty,$before,$before+$qty,$order,"Penerimaan supplier di {$loc->label()} oleh {$actor->name}");
+    $from=$order->fromStockLocation??$this->locations->ensureStoreLocation((int)$order->store_id);$to=$order->toStockLocation;
+    $fromRow=$this->row($p,$from);$toRow=$this->row($p,$to);
+    $fromBefore=(int)$fromRow->quantity_pieces;$toBefore=(int)$toRow->quantity_pieces;$agg=(int)$p->sellable_stock;
+    $fromRow->quantity_pieces=$fromBefore-$qty;
+    if($order->from_stock_location_id!==null)$fromRow->transfer_reserved_pieces=max(0,(int)$fromRow->transfer_reserved_pieces-(int)$item->planned_pieces);
+    $fromRow->save();
+    $toRow->quantity_pieces=$toBefore+$qty;$toRow->save();
+    if($qty>0){$pair=(string)Str::uuid();
+     $actors="dikirim ".($order->creator?->name??'admin utama').", diterima {$actor->name}";
+     $this->movement($actor,$p,$from,$from,$to,'transfer_out',-$qty,$agg,$agg,$fromBefore,$fromBefore-$qty,$order,"Kirim Store ke {$to->label()} ({$actors})",$pair);
+     $this->movement($actor,$p,$to,$from,$to,'transfer_in',$qty,$agg,$agg,$toBefore,$toBefore+$qty,$order,"Kirim Store ke {$to->label()} ({$actors})",$pair);}
    }else{
     $from=$order->fromStockLocation;$to=$order->toStockLocation;$fromRow=$this->row($p,$from);$toRow=$this->row($p,$to);
     $fromBefore=(int)$fromRow->quantity_pieces;$toBefore=(int)$toRow->quantity_pieces;$agg=(int)$p->sellable_stock;
@@ -243,7 +279,7 @@ class StockTransferOrderService {
   $order->status=StockTransferOrder::STATUS_COMPLETED;$order->received_by=(int)$actor->id;$order->received_at=now();if($note)$order->note=trim(($order->note?$order->note.' ':'').$note);$order->save();
   $this->audit($actor,$order,'stock_transfer_order.received',[]);
   $summary=$this->summary($order->fresh('items'));
-  if($supplier)$this->notifications->notifyAdmins((int)$actor->store_id,$notifyExceptId,'stock_transfer_order.supplier_received','Kiriman supplier diterima gudang luar',"{$actor->name} menerima kiriman supplier #{$order->id} di {$order->toStockLocation->label()}: {$summary}. Stok gudang luar sudah bertambah, Store tidak berkurang.",'stock_transfer_order',(int)$order->id,'/riwayat-transfer/'.$order->id,'stock_transfer_order:'.$order->id.':received');
+  if($supplier)$this->notifications->notifyAdmins((int)$actor->store_id,$notifyExceptId,'stock_transfer_order.store_to_warehouse_received','Kiriman Store diterima gudang luar',"{$actor->name} menerima kiriman dari Store #{$order->id} di {$order->toStockLocation->label()}: {$summary}. Stok Store sudah berkurang dan gudang luar bertambah.",'stock_transfer_order',(int)$order->id,'/riwayat-transfer/'.$order->id,'stock_transfer_order:'.$order->id.':received');
   else $this->notifications->notifyChecklistLocationUsers(storeId:(int)$actor->store_id,exceptUserId:$notifyExceptId,type:'stock_transfer_order.mutation_received',title:'Mutasi diterima di Store',body:"{$actor->name} menerima mutasi #{$order->id} di Store: {$summary}. Stok {$order->fromStockLocation->label()} sudah berkurang dan Store bertambah.",targetType:'stock_transfer_order',targetId:(int)$order->id,targetPath:'/riwayat-transfer/'.$order->id,dedupeKey:'stock_transfer_order:'.$order->id.':received',locationIds:[(int)$order->from_stock_location_id]);
   return ['order'=>$this->load($order)];
  }
@@ -263,11 +299,14 @@ class StockTransferOrderService {
    // sebagai ditolak agar tidak ada pending menggantung.
    QtyChangeApproval::withoutGlobalScopes()->where('stock_transfer_order_id',$order->id)->where('status',QtyChangeApproval::STATUS_PENDING)
     ->update(['status'=>QtyChangeApproval::STATUS_REJECTED,'reviewed_by'=>(int)$actor->id,'reviewed_at'=>now(),'review_note'=>'Transfer dibatalkan Admin Utama.','pending_key'=>null]);
-   if($order->type===StockTransferOrder::TYPE_WAREHOUSE_TO_STORE){foreach($order->items as $item){$p=Product::query()->lockForUpdate()->find($item->product_id);if($p){$row=$this->row($p,$order->fromStockLocation);$held=$item->handed_over_pieces!==null?(int)$item->handed_over_pieces:(int)$item->planned_pieces;$row->transfer_reserved_pieces=max(0,(int)$row->transfer_reserved_pieces-$held);$row->save();}}}
+   // Lepas reservasi lokasi asal kedua arah. Kiriman lama sebelum
+   // aturan satu pintu (from kosong) belum punya reservasi Store,
+   // jadi tidak ada yang dilepas untuknya.
+   if($order->from_stock_location_id!==null){foreach($order->items as $item){$p=Product::query()->lockForUpdate()->find($item->product_id);if($p){$row=$this->row($p,$order->fromStockLocation);$held=$item->handed_over_pieces!==null?(int)$item->handed_over_pieces:(int)$item->planned_pieces;$row->transfer_reserved_pieces=max(0,(int)$row->transfer_reserved_pieces-$held);$row->save();}}}
    $order->status=StockTransferOrder::STATUS_CANCELLED;$order->cancelled_by=(int)$actor->id;$order->cancelled_at=now();$order->save();$this->audit($actor,$order,'stock_transfer_order.cancelled',[]);
    $summary=$this->summary($order->fresh('items'));
-   $kind=$order->type===StockTransferOrder::TYPE_SUPPLIER_INBOUND?'kiriman supplier':'mutasi ke Store';
-   $effect=$order->type===StockTransferOrder::TYPE_SUPPLIER_INBOUND?'Stok supplier tidak tercatat.':'Reservasi mutasi dilepas dan stok tidak bergerak.';
+   $kind=$order->type===StockTransferOrder::TYPE_SUPPLIER_INBOUND?'kiriman Store ke gudang luar':'mutasi ke Store';
+   $effect='Reservasi dilepas dan stok tidak bergerak.';
    if($actor->isAdministrator()){
     $warehouseId=(int)($order->type===StockTransferOrder::TYPE_SUPPLIER_INBOUND?$order->to_stock_location_id:$order->from_stock_location_id);
     $this->notifications->notifyChecklistLocationUsers(storeId:(int)$actor->store_id,exceptUserId:(int)$actor->id,type:'stock_transfer_order.cancelled',title:'Transfer dibatalkan admin utama',body:"{$actor->name} membatalkan {$kind} #{$order->id}: {$summary}. {$effect}",targetType:'stock_transfer_order',targetId:(int)$order->id,targetPath:'/riwayat-transfer/'.$order->id,dedupeKey:'stock_transfer_order:'.$order->id.':cancelled',locationIds:[$warehouseId]);

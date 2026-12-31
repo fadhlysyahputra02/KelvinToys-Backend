@@ -89,7 +89,7 @@ class StockMovement extends Model
         'external_warehouse_stock_removed' => 'Barang dihapus dari gudang luar',
         'external_warehouse_emptied' => 'Stok gudang luar dikosongkan',
         'external_warehouse_correction' => 'Koreksi stok gudang luar',
-        'supplier_warehouse_receipt' => 'Penerimaan supplier gudang luar',
+        'supplier_warehouse_receipt' => 'Penerimaan gudang luar dari Store',
         self::TYPE_WAREHOUSE_TRANSFER_REJECTED => 'Permintaan transfer ditolak',
         'mark_unsellable' => 'Ditandai tidak layak jual',
         'receive_unsellable' => 'Penerimaan stok tidak layak jual',

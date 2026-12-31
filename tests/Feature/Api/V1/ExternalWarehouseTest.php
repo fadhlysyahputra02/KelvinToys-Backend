@@ -577,8 +577,8 @@ class ExternalWarehouseTest extends TestCase
         ]);
 
         // Admin gudang tidak bisa menambah item sendiri, termasuk
-        // lewat API langsung. Item baru masuk lewat kiriman supplier
-        // Admin Utama lalu checklist penerimaan.
+        // lewat API langsung. Item baru masuk gudang luar lewat Kirim ke Gudang Luar
+        // dari Store oleh Admin Utama lalu checklist penerimaan.
         $newProduct = $this->makeProduct('OCT-601', 5);
         $this->setLocationStock($newProduct, [$storeLocation->id => 5]);
         $this->as($token)
