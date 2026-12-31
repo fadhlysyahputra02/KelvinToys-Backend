@@ -177,10 +177,10 @@ class QtyChangeApprovalTest extends TestCase
         $this->assertSame(1, $this->notif($this->ag, 'qty_approval.approved'));
     }
 
-    public function test_supplier_exact_qty_no_approval_difference_reject_returns_to_receipt(): void
+    public function test_store_to_warehouse_exact_qty_no_approval_difference_reject_returns_to_receipt(): void
     {
-        $a = $this->product('QAP-3', 0, 2);
-        $r = $this->as($this->adminToken)->postJson('/api/v1/stock-transfer-orders/supplier-inbounds', [
+        $a = $this->product('QAP-3', 50, 2);
+        $r = $this->as($this->adminToken)->postJson('/api/v1/stock-transfer-orders/store-to-warehouse', [
             'warehouse_stock_location_id' => $this->external->id,
             'items' => [['product_id' => $a->id, 'quantity_pieces' => 50]],
         ])->assertCreated();
@@ -199,18 +199,20 @@ class QtyChangeApprovalTest extends TestCase
             ->assertJsonPath('data.pending_qty_approval.items.0.quantity_requested', 48)
             ->assertJsonPath('data.pending_qty_approval.items.0.delta_pieces', -2);
         $this->assertSame(2, $this->qty($a, $this->external));
+        $this->assertSame(50, $this->qty($a, $this->storeLoc));
 
         // Checklist ulang saat menunggu approve tidak bisa (pending ganda).
         $this->as($this->agToken)->postJson("/api/v1/stock-transfer-orders/{$id}/receive", [
             'items' => [['item_id' => $item['id'], 'quantity_pieces' => 50]],
         ])->assertStatus(422);
 
-        // Tolak: kembali menunggu penerimaan, stok belum bertambah.
+        // Tolak: kembali menunggu penerimaan, stok tidak bergerak.
         $this->as($this->adminToken)
             ->postJson('/api/v1/admin/qty-approvals/'.$pending->json('data.qty_approval.id').'/reject', [
-                'note' => 'Klaim ke supplier dulu',
+                'note' => 'Periksa ulang kiriman Store dulu',
             ])->assertOk()->assertJsonPath('data.transfer.status', 'awaiting_receipt');
         $this->assertSame(2, $this->qty($a, $this->external));
+        $this->assertSame(50, $this->qty($a, $this->storeLoc));
         $this->assertSame(1, $this->notif($this->ag, 'qty_approval.rejected'));
 
         // Qty sama persis lanjut tanpa persetujuan.
@@ -219,6 +221,7 @@ class QtyChangeApprovalTest extends TestCase
         ])->assertOk()->assertJsonPath('data.status', 'completed')
             ->assertJsonPath('data.approval_required', false);
         $this->assertSame(52, $this->qty($a, $this->external));
+        $this->assertSame(0, $this->qty($a, $this->storeLoc));
     }
 
     public function test_handover_exact_no_approval_difference_reject_and_approve_recheck(): void

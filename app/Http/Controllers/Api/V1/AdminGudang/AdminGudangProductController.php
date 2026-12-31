@@ -108,14 +108,15 @@ class AdminGudangProductController extends Controller
 
     /**
      * Admin gudang tidak bisa menambah item sendiri. Item baru masuk
-     * gudang hanya lewat kiriman supplier Admin Utama lalu checklist
+     * gudang hanya lewat Kirim ke Gudang Luar dari Store oleh Admin
+     * Utama lalu checklist
      * penerimaan; endpoint lama ditutup agar tidak bisa bypass API.
      */
     public function store(Request $request): JsonResponse
     {
         return ApiResponse::error(
             'ADMIN_GUDANG_ADD_PRODUCT_FORBIDDEN',
-            'Admin gudang tidak bisa menambah item sendiri. Item baru masuk lewat kiriman supplier Admin Utama.',
+            'Admin gudang tidak bisa menambah item sendiri. Item baru masuk gudang luar lewat Kirim ke Gudang Luar dari Store oleh Admin Utama.',
             410,
         );
     }

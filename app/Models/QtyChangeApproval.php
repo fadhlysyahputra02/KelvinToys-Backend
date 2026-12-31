@@ -9,7 +9,8 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
 /**
  * Pengajuan perubahan qty oleh admin gudang yang wajib disetujui
  * admin utama: koreksi Edit Qty gudang luar, selisih checklist
- * penerimaan supplier, atau selisih checklist penyerahan mutasi.
+ * penerimaan gudang luar dari Store, atau selisih checklist
+ * penyerahan mutasi.
  * Selama status pending stok belum berubah sama sekali.
  */
 class QtyChangeApproval extends Model
@@ -81,7 +82,7 @@ class QtyChangeApproval extends Model
     {
         return match ($this->type) {
             self::TYPE_STOCK_CORRECTION => 'Koreksi Qty Gudang',
-            self::TYPE_SUPPLIER_RECEIPT => 'Penerimaan Supplier',
+            self::TYPE_SUPPLIER_RECEIPT => 'Penerimaan Gudang Luar dari Store',
             self::TYPE_MUTATION_HANDOVER => 'Penyerahan Mutasi ke Store',
             default => $this->type,
         };

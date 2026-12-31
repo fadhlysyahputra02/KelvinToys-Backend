@@ -28,9 +28,9 @@ class StockTransferOrder extends Model {
  private function userArray(?User $u,?int $id):?array{return $id===null?null:['id'=>$id,'name'=>$u?->name,'username'=>$u?->username];}
  public function statusLabel():string{return match($this->status){self::STATUS_AWAITING_HANDOVER=>'Menunggu penyerahan admin gudang',self::STATUS_AWAITING_RECEIPT=>$this->type===self::TYPE_SUPPLIER_INBOUND?'Menunggu penerimaan admin gudang':'Menunggu penerimaan admin utama di Store',self::STATUS_AWAITING_QTY_APPROVAL=>'Menunggu persetujuan qty Admin Utama (stok belum berubah)',self::STATUS_COMPLETED=>'Selesai',self::STATUS_CANCELLED=>'Dibatalkan',default=>$this->status};}
  public function narrative():string{
-  $from=$this->fromStockLocation?->label()??'Supplier'; $to=$this->toStockLocation?->label()??'Gudang';
+  $from=$this->fromStockLocation?->label()??'Store'; $to=$this->toStockLocation?->label()??'Gudang';
   $items=$this->relationLoaded('items')?$this->items->map(fn($i)=>"{$i->product_name_snapshot} ({$i->item_code_snapshot}) direncanakan {$i->planned_pieces} pcs".($i->handed_over_pieces!==null?", diserahkan {$i->handed_over_pieces} pcs":'').($i->received_pieces!==null?", diterima {$i->received_pieces} pcs":''))->implode('; '):'';
-  $kind=$this->type===self::TYPE_SUPPLIER_INBOUND?'Penerimaan supplier':'Mutasi gudang luar ke Store';
+  $kind=$this->type===self::TYPE_SUPPLIER_INBOUND?'Kirim Store ke gudang luar':'Mutasi gudang luar ke Store';
   $actors='Dibuat oleh '.($this->creator?->name??'pengguna #'.$this->created_by);
   if($this->handed_over_by!==null)$actors.=', diserahkan oleh '.($this->handedOverBy?->name??'pengguna #'.$this->handed_over_by);
   if($this->received_by!==null)$actors.=', diterima oleh '.($this->receivedBy?->name??'pengguna #'.$this->received_by);

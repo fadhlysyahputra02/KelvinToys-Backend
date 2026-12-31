@@ -73,7 +73,7 @@ class QtyApprovalService
             if ($row === null) {
                 return $this->error(
                     'PRODUCT_NOT_IN_STOCK_LOCATION',
-                    "Barang {$product->item_code} belum ada di {$location->label()}. Item baru masuk lewat kiriman supplier Admin Utama.",
+                    "Barang {$product->item_code} belum ada di {$location->label()}. Item baru masuk gudang luar lewat Kirim ke Gudang Luar dari Store oleh Admin Utama.",
                     422,
                 );
             }
