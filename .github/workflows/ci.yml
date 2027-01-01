@@ -47,3 +47,42 @@ jobs:
 
       - name: Jalankan test backend
         run: php artisan test
+
+  deploy-dev:
+    name: Deploy backend dev ke OpenPort
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    concurrency:
+      group: deploy-backend-dev
+      cancel-in-progress: false
+    steps:
+      - name: Siapkan kunci SSH deploy
+        env:
+          DEV_DEPLOY_SSH_KEY: ${{ secrets.DEV_DEPLOY_SSH_KEY }}
+          DEV_DEPLOY_KNOWN_HOSTS: ${{ secrets.DEV_DEPLOY_KNOWN_HOSTS }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$DEV_DEPLOY_SSH_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          printf '%s\n' "$DEV_DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+
+      - name: Deploy backend dev
+        env:
+          DEV_DEPLOY_HOST: ${{ secrets.DEV_DEPLOY_HOST }}
+          DEV_DEPLOY_PORT: ${{ secrets.DEV_DEPLOY_PORT }}
+          DEV_DEPLOY_USER: ${{ secrets.DEV_DEPLOY_USER }}
+        run: ssh -i ~/.ssh/id_ed25519 -p "$DEV_DEPLOY_PORT" -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=20 "$DEV_DEPLOY_USER@$DEV_DEPLOY_HOST"
+
+      - name: Verifikasi health dev dari luar
+        run: |
+          for i in $(seq 1 15); do
+            if curl -fsS --max-time 10 https://dev-api.kelvintoys.web.id/api/v1/health; then
+              echo
+              exit 0
+            fi
+            sleep 2
+          done
+          exit 1
