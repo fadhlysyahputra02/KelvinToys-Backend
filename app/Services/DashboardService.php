@@ -54,6 +54,7 @@ class DashboardService
                 'net_sales' => $row['net_sales'] ?? '0.00',
                 'gross_profit' => $row['gross_profit'] ?? '0.00',
                 'transactions' => (int) ($row['sale_count'] ?? 0),
+                'recent_sales' => $this->recentSalesForDate($date),
             ];
         }
 
@@ -192,29 +193,61 @@ class DashboardService
     }
 
     /**
+     * Sepuluh transaksi final terakhir pada satu tanggal bisnis,
+     * untuk detail saat batang grafik hari itu diklik.
+     *
+     * @return list<array<string, mixed>>
+     */
+    private function recentSalesForDate(string $date): array
+    {
+        $period = $this->reports->resolvePeriod($date, $date);
+
+        return Sale::query()
+            ->with(['salesOwner:id,name', 'order:id,order_number,status'])
+            ->where('finalized_at', '>=', $period['start_utc'])
+            ->where('finalized_at', '<', $period['end_exclusive_utc'])
+            ->orderByDesc('finalized_at')
+            ->orderByDesc('id')
+            ->limit(10)
+            ->get()
+            ->map(fn (Sale $sale): array => $this->saleSummary($sale))
+            ->all();
+    }
+
+    /**
      * @return list<array<string, mixed>>
      */
     private function recentSales(): array
     {
         return Sale::query()
-            ->with('salesOwner:id,name')
+            ->with(['salesOwner:id,name', 'order:id,order_number,status'])
             ->orderByDesc('finalized_at')
             ->orderByDesc('id')
             ->limit(5)
             ->get()
-            ->map(fn (Sale $sale): array => [
-                'id' => (int) $sale->id,
-                'invoice_number' => $sale->sale_number,
-                'finalized_at' => $sale->finalized_at?->toIso8601String(),
-                'customer_name' => $sale->customer_name_snapshot !== ''
-                    ? $sale->customer_name_snapshot
-                    : null,
-                'sales_name' => $sale->salesOwner?->name
-                    ?? ($sale->sales_owner_name_snapshot !== '' && $sale->sales_owner_name_snapshot !== null
-                        ? $sale->sales_owner_name_snapshot
-                        : null),
-                'net_total' => (string) $sale->net_total,
-            ])
+            ->map(fn (Sale $sale): array => $this->saleSummary($sale))
             ->all();
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function saleSummary(Sale $sale): array
+    {
+        return [
+            'id' => (int) $sale->id,
+            'invoice_number' => $sale->sale_number,
+            'order_number' => $sale->order?->order_number,
+            'status' => $sale->order?->status,
+            'finalized_at' => $sale->finalized_at?->toIso8601String(),
+            'customer_name' => $sale->customer_name_snapshot !== ''
+                ? $sale->customer_name_snapshot
+                : null,
+            'sales_name' => $sale->salesOwner?->name
+                ?? ($sale->sales_owner_name_snapshot !== '' && $sale->sales_owner_name_snapshot !== null
+                    ? $sale->sales_owner_name_snapshot
+                    : null),
+            'net_total' => (string) $sale->net_total,
+        ];
     }
 }
