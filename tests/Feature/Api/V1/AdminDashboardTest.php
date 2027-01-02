@@ -414,6 +414,18 @@ class AdminDashboardTest extends TestCase
         $this->assertSame('153000.00', $daily[6]['net_sales']);
         $this->assertSame(1, $daily[6]['transactions']);
 
+        // Detail klik batang: transaksi hari terpilih saja, lengkap
+        // nomor pesanan/status, dan hari tanpa transaksi kosong.
+        $this->assertSame([], $daily[1]['recent_sales']);
+        $this->assertCount(1, $daily[6]['recent_sales']);
+        $this->assertSame($saleToday->id, $daily[6]['recent_sales'][0]['id']);
+        $this->assertSame(
+            Order::withoutGlobalScopes()->findOrFail($saleToday->order_id)->order_number,
+            $daily[6]['recent_sales'][0]['order_number']
+        );
+        $this->assertSame(Order::STATUS_FINALIZED, $daily[6]['recent_sales'][0]['status']);
+        $this->assertSame('180000.00', $daily[6]['recent_sales'][0]['net_total']);
+
         // Stok menipis: 11 produk <12 (hold 2, lima 5, sepuluh 10, sebelas 11,
         // pengisi 1/3/4/6/7/8/9), items maks 10 urut tersedia terkecil.
         $response->assertJsonPath('data.low_stock.threshold', 12)
@@ -467,6 +479,29 @@ class AdminDashboardTest extends TestCase
             // 1 confirmed tanpa checklist + 1 finalized tanpa checklist.
             ->assertJsonPath('data.pending.warehouse_checklists_unfinished', 2);
         $this->assertSame($saleB->id, $responseB->json('data.recent_sales.0.id'));
+    }
+
+    public function test_daily_recent_sales_are_limited_to_latest_ten(): void
+    {
+        $product = $this->createProduct($this->storeA, 'DASH-10', 'Produk Dashboard');
+        $sales = [];
+        for ($i = 0; $i < 11; $i++) {
+            $sales[] = $this->createSale(
+                $this->storeA,
+                $this->adminA,
+                $this->salesA,
+                $product,
+                1,
+                CarbonImmutable::create(2026, 12, 25, 3, 0, 0, 'UTC')->addMinutes($i),
+            );
+        }
+
+        $response = $this->as($this->adminA)->getJson('/api/v1/admin/dashboard')->assertOk();
+        $today = $response->json('data.last_7_days.daily.6.recent_sales');
+
+        $this->assertCount(10, $today);
+        $this->assertSame($sales[10]->id, $today[0]['id']);
+        $this->assertSame($sales[1]->id, $today[9]['id']);
     }
 
     public function test_sales_and_legacy_warehouse_are_rejected(): void
